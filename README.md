@@ -29,11 +29,34 @@ Requirements are summarized in [docs/specifications.md](docs/specifications.md).
 | RNF08 | Specs, architecture, agent rules, prompts and outcomes | `docs/`, `AGENTS.md`, [AI harness](docs/ai-harness.md) | — |
 
 ## Architecture
+```mermaid
+flowchart TD
+    User["User / Browser"]
+    subgraph Compose["Docker Compose · local development"]
+        UI["Frontend · React + TypeScript / nginx<br/>Host port 3000"]
+        API["Portability API · Java 25 / Spring Boot 4<br/>REST, business rules, durable scheduler<br/>Host port 8080"]
+        Central["Central Mock · Java 25 / Spring Boot 4<br/>Authorization, schedule, async decisions<br/>Host port 8081"]
+        subgraph PG["PostgreSQL 18 · host port 5432"]
+            PDB[("portability<br/>operations, reservations, audit")]
+            CDB[("central<br/>consents, installments, accounts")]
+        end
+        UI -->|"/api · REST / JSON"| API
+        API <-->|"Signed HTTP · HMAC-SHA256<br/>202 + protocol, status polling"| Central
+        API <-->|"JPA / Flyway"| PDB
+        Central <-->|"JPA / Flyway"| CDB
+    end
+    User -->|"HTTP · localhost:3000"| UI
+    classDef browser fill:#f1f5f9,stroke:#64748b,color:#172033
+    classDef service fill:#dbeafe,stroke:#2563eb,color:#172033
+    classDef mock fill:#fef3c7,stroke:#d97706,color:#172033
+    classDef db fill:#ccfbf1,stroke:#0f766e,color:#172033
+    class User browser
+    class UI,API service
+    class Central mock
+    class PDB,CDB db
 ```
-Browser ──HTTP──> nginx (frontend, :3000) ──/api──> Portability API (:8080) ──signed HTTP──> Central mock (:8081)
-                                                     │                                        │
-                                                     └── PostgreSQL: database "portability"   └── database "central"
-```
+
+**Container diagram (C4-style).** The browser communicates with nginx, which serves React and proxies API calls. The API owns operation state, durable scheduling and audit events; the independent Central owns the simulated schedule and account changes. The two databases reside in one PostgreSQL instance but use separate database roles. All published host ports bind to loopback only. See [detailed architectural decisions](docs/architecture.md).
 | Path | Purpose |
 |---|---|
 | `backend/` | Portability API (Spring Boot). Pragmatic hexagonal layout: `domain` (entities, repositories), `application` (services, the `CentralGateway` port, scheduler-driven processor), `adapter.central` (signed HTTP client), `adapter.web` (REST, Problem Details), `adapter.scheduling` |
@@ -46,12 +69,14 @@ Browser ──HTTP──> nginx (frontend, :3000) ──/api──> Portability 
 One PostgreSQL instance hosts two databases. Each application connects with its own role, and neither role can connect to the other's database. Each application owns its Flyway migrations (`src/main/resources/db/migration`).
 
 ## Run with Docker Compose
+For an AI-assisted local start, use the [startup prompt](docs/start-prompt.md) with Claude Code or Codex. It preserves existing database volumes and credentials and leaves the stack running for manual acceptance.
+
 Prerequisites: Docker with Compose v2 (checked with Docker 29.4.2, Compose 5.1.3). Nothing else is needed: the images build the Java and frontend code.
 ```sh
 cp .env.example .env   # replace every value with your own; the HMAC secret needs at least 32 bytes
 docker compose up -d --build --wait
 ```
-For example, `openssl rand -hex 32` generates a suitable secret. `--wait` returns once PostgreSQL, both Spring applications (Actuator health) and nginx are healthy.
+For example, `openssl rand -hex 32` generates a suitable secret. `--wait` returns once PostgreSQL and both Spring applications (Actuator health) are healthy and nginx is running. Verify the dashboard HTTP response separately; nginx does not have a Compose healthcheck.
 
 - Dashboard: http://localhost:3000 (nginx forwards `/api/` to the backend)
 - Backend health: http://localhost:8080/actuator/health
