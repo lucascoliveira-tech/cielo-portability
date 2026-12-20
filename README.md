@@ -3,7 +3,7 @@
 A fullstack technical challenge simulating consent, future discount schedules and asynchronous payroll-deduction portability between creditors.
 
 ## Status
-F01 (bootstrap), F02 (Central mock), F03 (opt-in and schedule query), F04 (portability registration and idempotency), F05 (asynchronous confirmation and recovery) and F06 (operation history, audit and error feedback) are implemented. The frontend workflows (F07) are not implemented yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
+F01 (bootstrap), F02 (Central mock), F03 (opt-in and schedule query), F04 (portability registration and idempotency), F05 (asynchronous confirmation and recovery), F06 (operation history, audit and error feedback) and F07 (React dashboard) are implemented. Delivery documentation (F08) is pending. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
 
 ## Structure
 | Path | Purpose |
@@ -44,7 +44,7 @@ Configuration environment variables (defaults in each `application.yml`): `PORTA
 ```sh
 cd backend && ./mvnw verify        # needs Docker for Testcontainers
 cd central-mock && ./mvnw verify   # needs Docker for Testcontainers
-cd frontend && npm run build && npm run lint
+cd frontend && npm run build && npm run lint && npm test
 docker compose --env-file .env.example config --quiet
 ```
 If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before running `./mvnw`.
@@ -52,6 +52,8 @@ If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before runn
 Central mock tests (28) run over real HTTP against PostgreSQL. They cover the HMAC contract (every response signature is verified), authorization, schedule access, idempotent replay and conflict, concurrent same-key submissions, concurrent reservation of one installment, eligibility rejections, confirm/reject effects on accounts, single decision, and the timeout scenario.
 
 Backend tests (66) cover read endpoints and audit history (chronological events, no sensitive data, database-level append-only enforcement for UPDATE/DELETE/TRUNCATE, duplicate Central protocol handled as a recoverable failure, Problem Details with a `code` for every error), durable processing (timeout recovery with the same key and payload, capped exponential backoff, bounded Retry-After polling, confirm/reject with reservation release, status-check failures that never reject, concurrent schedulers, the race with the initial submission, crash recovery after claim expiry, discarding a stale worker's outcome, terminal states never reprocessed), operation registration (REQUESTED is committed before the Central call, signed submission with a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests, eligibility and authorization, and uncertain failures kept REQUESTED), plus the HMAC signer (same reference value as the Central's), the Central adapter against a local HTTP stub (signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses), opt-in creation, repetition and concurrency, schedule access control and filtering, and Problem Details mapping.
+
+Frontend tests (25, Vitest + Testing Library on jsdom, `fetch` stubbed) cover the Idempotency-Key kept across retries after a lost response and a technical failure, a new key for a changed payload and after success, a single request for repeated clicks, business refusals versus technical failures (Problem `code`), detail polling that stops at a terminal state, chronological events, schedule eligibility and selection, the unauthorized-beneficiary message, and the formatting helpers.
 
 ## API (implemented so far)
 | Endpoint | Result |
@@ -81,6 +83,7 @@ A Spring `@Scheduled` task (every second) drives active operations. Its state li
 - **`REQUESTED`:** resubmits the stored payload (sorted installments) with the same Central Idempotency-Key (the operation ID). A `202` moves it to `PENDING`.
 - **`PENDING`:** polls `GET /operacoes-portabilidade/{protocol}`. The next check uses `Retry-After` bounded to [1 s, 1 min], or 2 s. `CONFIRMADA`/`REJEITADA` commit `CONFIRMED`/`REJECTED` (with the reason), release the installment reservations and append the event in one transaction.
 - **Failures** (timeout, unavailable, invalid signature, unexpected response, unknown protocol or status) leave the status unchanged, append `INTEGRATION_FAILURE`, and schedule a retry with backoff `initial-delay × multiplier^(n−1)`, capped at `max-delay` (2 s, 4 s, 8 s … 1 min). They are retried indefinitely and never become a rejection. Signatures are verified before any response is read, and a status response must name the requested protocol.
+
 - Settings (`operations.processing.*`): `claim-duration` (PT30S, must exceed the Central connect and read timeouts; checked at startup), `retry.initial-delay` (PT2S), `retry.multiplier` (2.0), `retry.max-delay` (PT1M), `polling.default-interval` (PT2S), `polling.min-interval` (PT1S), `polling.max-interval` (PT1M), `batch-size` (20), `scheduler-interval` (PT1S). Environment overrides: `OPERATIONS_CLAIM_DURATION`, `OPERATIONS_RETRY_INITIAL_DELAY`, `OPERATIONS_RETRY_MAX_DELAY`.
 
 ### Audit history (F06)
@@ -88,6 +91,13 @@ A Spring `@Scheduled` task (every second) drives active operations. Its state li
 - Append-only at the database level: triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `operation_events`. This applies to every role, including the table owner. A superuser or the owner can still drop the trigger; production would separate the migration owner from a restricted application role.
 - Safe details: messages are purpose-built (installment IDs, protocol, failure kind and a safe message, the Central's rejection reason) and never include accounts, payloads, secrets or signatures. A sanitizer also removes control characters, masks hexadecimal runs of 32+ characters (HMAC-like values) and caps the length at 500.
 - A Central protocol already assigned to another operation is recorded as `INTEGRATION_FAILURE` (`UNEXPECTED_RESPONSE`). The operation stays `REQUESTED` and is retried with backoff instead of failing with HTTP 500.
+
+## Dashboard (F07)
+Portuguese UI at http://localhost:3000, in one page: 1) opt-in per agreement and schedule lookup; 2) schedule with agreement, amount, deduction date, status, current creditor and account, and eligibility (only eligible rows can be selected); 3) portability request with the new creditor and destination account; 4) operation list with details, installment snapshots and the event history.
+- Idempotency: the key (`crypto.randomUUID()`) belongs to one logical submission, identified by its normalized payload. It is kept for retries ("Tentar novamente" or another click) after a lost response or a technical failure, replaced when the payload changes, and discarded after a `202`. A ref blocks a second submission while one is in flight, and the button is disabled.
+- Status: `REQUESTED` and `PENDING` are both shown as "Pendente". The detail polls every 3 s and the list every 5 s while something is pending; polling stops at `CONFIRMED`/`REJECTED`. A terminal transition refreshes the schedule and the list.
+- Feedback: business refusals (4xx codes such as `INSTALLMENT_NOT_ELIGIBLE`, `BENEFICIARY_NOT_AUTHORIZED`) appear as a red "Solicitação recusada" alert without a retry. Technical failures (`CENTRAL_*`, 5xx, no response) appear as a dashed amber "Falha técnica — é seguro tentar novamente" alert with a retry. An operation with `lastIntegrationFailure` is marked "Falha de integração recuperável — não é uma rejeição", while a Central rejection shows "Rejeição de negócio" and its reason.
+- State: React hooks and `fetch` only; no router or state library. Styling is plain CSS (responsive grid, horizontally scrolling tables on small screens, visible focus, status conveyed by text and not only by color).
 
 ## Central simulation
 Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002` rejects, and `BEN-003` delays the first `202` to simulate a lost response. Confirmation changes the installments' receiving account; rejection keeps it. Delays are configurable. Full contract, HMAC canonical form, seed data and scenarios: [docs/central-mock.md](docs/central-mock.md).
@@ -106,6 +116,8 @@ Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002`
 | Vite / `@vitejs/plugin-react` | 8.4.4 / 6.3.1 | Template default |
 | TypeScript | 7.0.2 | Template default |
 | oxlint | 1.98.0 | Template default linter |
+| Vitest / jsdom | 5.1.2 / 31.3.0 | Frontend tests (dev only); Vitest reuses the Vite config |
+| `@testing-library/react` / `@testing-library/dom` | 16.3.3 / 10.4.2 | Render components and query them by accessible role and label (dev only) |
 | Runtime images | eclipse-temurin:25-jre, node:22-alpine (build), nginx:1.29-alpine | |
 
 The README sections required at delivery (sample workflow, Central simulation, trade-offs, future improvements) will be added in F08.

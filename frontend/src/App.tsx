@@ -1,10 +1,164 @@
-function App() {
+import { useCallback, useRef, useState } from 'react'
+import { api, type Installment, type Operation } from './api'
+import { AuthorizationForm } from './components/AuthorizationForm'
+import { ErrorAlert } from './components/ErrorAlert'
+import { OperationDetail } from './components/OperationDetail'
+import { OperationsPanel } from './components/OperationsPanel'
+import { PortabilityForm } from './components/PortabilityForm'
+import { ScheduleTable } from './components/ScheduleTable'
+import { describeError, integrationFailureLabel, type Feedback } from './errors'
+
+export default function App() {
+  const [beneficiaryId, setBeneficiaryId] = useState<string | null>(null)
+  const [schedule, setSchedule] = useState<Installment[] | null>(null)
+  const [scheduleLoading, setScheduleLoading] = useState(false)
+  const [scheduleError, setScheduleError] = useState<Feedback | null>(null)
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
+  const [submitted, setSubmitted] = useState<Operation | null>(null)
+  const [operationsReload, setOperationsReload] = useState(0)
+  const [operationId, setOperationId] = useState<string | null>(null)
+  const latestSchedule = useRef(0)
+
+  const loadSchedule = useCallback(async (id: string) => {
+    const request = ++latestSchedule.current
+    setScheduleLoading(true)
+    setScheduleError(null)
+    try {
+      const installments = await api.schedule(id)
+      if (request !== latestSchedule.current) return
+      setSchedule(installments)
+      // Keeps only selections that are still eligible after a refresh.
+      const eligible = new Set(installments.filter((item) => item.eligible).map((item) => item.installmentId))
+      setSelectedIds((current) => new Set([...current].filter((selected) => eligible.has(selected))))
+    } catch (caught) {
+      // The last loaded schedule (and the form state built on it) is kept when a refresh fails.
+      if (request === latestSchedule.current) setScheduleError(describeError(caught))
+    } finally {
+      if (request === latestSchedule.current) setScheduleLoading(false)
+    }
+  }, [])
+
+  const consult = useCallback(
+    (id: string) => {
+      if (id !== beneficiaryId) {
+        setSchedule(null)
+        setSelectedIds(new Set())
+        setSubmitted(null)
+        setOperationId(null)
+      }
+      setBeneficiaryId(id)
+      setOperationsReload((value) => value + 1)
+      void loadSchedule(id)
+    },
+    [beneficiaryId, loadSchedule],
+  )
+
+  const toggle = (installmentId: string) =>
+    setSelectedIds((current) => {
+      const next = new Set(current)
+      if (next.has(installmentId)) next.delete(installmentId)
+      else next.add(installmentId)
+      return next
+    })
+
+  const onSubmitted = (operation: Operation) => {
+    setSubmitted(operation)
+    setSelectedIds(new Set())
+    setOperationId(operation.id)
+    setOperationsReload((value) => value + 1)
+    void loadSchedule(operation.beneficiaryId)
+  }
+
+  const onStatusChange = useCallback(
+    (operation: Operation) => {
+      setOperationsReload((value) => value + 1)
+      if (operation.beneficiaryId === beneficiaryId) void loadSchedule(operation.beneficiaryId)
+    },
+    [beneficiaryId, loadSchedule],
+  )
+
+  const selected = schedule?.filter((installment) => selectedIds.has(installment.installmentId)) ?? []
+
   return (
-    <main className="app">
-      <h1>Payroll Deduction Portability</h1>
-      <p>Project bootstrap. Workflows are added in later tasks.</p>
-    </main>
+    <>
+      <header className="topbar">
+        <div className="container">
+          <p className="topbar__eyebrow">Consignado</p>
+          <h1>Portabilidade de descontos em folha</h1>
+        </div>
+      </header>
+      <main className="container layout">
+        <AuthorizationForm onConsult={consult} />
+
+        <section className="card" aria-labelledby="schedule-title" aria-busy={scheduleLoading}>
+          <div className="card__header">
+            <h2 id="schedule-title">2. Agenda de descontos {beneficiaryId ? `de ${beneficiaryId}` : ''}</h2>
+            {beneficiaryId && (
+              <button
+                type="button"
+                className="button button--secondary"
+                onClick={() => void loadSchedule(beneficiaryId)}
+                disabled={scheduleLoading}
+              >
+                Atualizar
+              </button>
+            )}
+          </div>
+          {!beneficiaryId && <p className="empty">Informe um beneficiário e consulte a agenda.</p>}
+          {scheduleLoading && schedule === null && <p className="muted">Consultando a agenda na Central…</p>}
+          {scheduleError && (
+            <ErrorAlert
+              feedback={scheduleError}
+              onRetry={beneficiaryId ? () => void loadSchedule(beneficiaryId) : undefined}
+              retryDisabled={scheduleLoading}
+            />
+          )}
+          {schedule !== null && schedule.length === 0 && (
+            <p className="empty">Nenhuma parcela encontrada para os convênios autorizados.</p>
+          )}
+          {schedule !== null && schedule.length > 0 && (
+            <ScheduleTable installments={schedule} selected={selectedIds} onToggle={toggle} />
+          )}
+        </section>
+
+        {beneficiaryId && schedule !== null && (
+          <PortabilityForm key={beneficiaryId} beneficiaryId={beneficiaryId} selected={selected} onSubmitted={onSubmitted} />
+        )}
+
+        <div aria-live="polite">
+          {submitted && (
+            <div
+              className={`notice ${submitted.lastIntegrationFailure ? 'notice--warning' : 'notice--success'}`}
+              role="status"
+            >
+              <p>
+                <strong>Solicitação registrada.</strong>{' '}
+                {submitted.lastIntegrationFailure
+                  ? `O envio à Central ainda não foi confirmado (${integrationFailureLabel(submitted.lastIntegrationFailure)}). A operação está pendente e será reenviada automaticamente; não é necessário solicitar de novo.`
+                  : 'A Central recebeu a solicitação e a operação aguarda a decisão.'}
+              </p>
+            </div>
+          )}
+        </div>
+
+        <div className="split">
+          <OperationsPanel
+            key={beneficiaryId ?? 'all'}
+            beneficiaryId={beneficiaryId}
+            reloadToken={operationsReload}
+            selectedId={operationId}
+            onSelect={setOperationId}
+          />
+          {operationId && (
+            <OperationDetail
+              key={operationId}
+              operationId={operationId}
+              onClose={() => setOperationId(null)}
+              onStatusChange={onStatusChange}
+            />
+          )}
+        </div>
+      </main>
+    </>
   )
 }
-
-export default App
