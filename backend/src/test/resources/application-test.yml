@@ -1,0 +1,5 @@
+central:
+  # base-url is set by IntegrationTest to the local Central stub.
+  hmac-secret: test-only-secret-not-used-outside-automated-tests
+  connect-timeout: PT1S
+  read-timeout: PT0.5S

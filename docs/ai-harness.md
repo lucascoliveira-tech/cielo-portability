@@ -12,8 +12,8 @@ Primary implementation: Claude Code. Fallback: Codex when Claude usage limit is 
 - No source code has been generated or executed. No build or test results exist yet.
 
 ## Handoff
-Current task: F02 — Central mock and reproducible simulation. Status: implemented and verified locally, awaiting human review (not committed). F01 was committed by the owner as `eb3a4db`.
-Next action: after human review and commit, run F03 — Opt-in and schedule query in the portability API. Its Central adapter must follow the HMAC contract in `docs/central-mock.md`, and the backend will need `CENTRAL_HMAC_SECRET` and the Central base URL.
+Current task: F03 — Opt-in and schedule query (API). Status: implemented and verified locally, awaiting human review (not committed). F02 was committed by the owner as `df29a6f`.
+Next action: after human review and commit, run F04 — Portability registration and idempotency in the API (local operation REQUESTED -> Central submission -> PENDING, Idempotency-Key, request hash, active-installment reservation). Extend `CentralGateway` and `HttpCentralGateway` with the operation calls, reusing the same HMAC contract (`Idempotency-Key` is part of the signed message).
 
 For each implementation session append a short entry:
 - Date, tool and actual prompt (or link to a committed prompt).
@@ -71,4 +71,28 @@ Commands executed and results (JAVA_HOME = Temurin 25.0.4):
 - Backend and frontend were not rebuilt (unchanged).
 
 Limitations and gaps: no scenarios for malformed responses or invalid response signatures from the Central. Those API error paths will need stubbed responses in F05/F06 tests. Unavailable Central is simulated by stopping the container. Eligibility uses the JVM's default time zone for "today". Seed deduction dates (June–August 2027) become ineligible once they pass. The decision batch runs in one transaction.
+Human review: pending.
+
+### 2026-12-20 — F03 Opt-in and schedule query (Claude Code, Opus 5.5)
+Prompt (user): "Read AGENTS.md, the approved specifications, architecture, central-mock contract and AI harness documentation. Implement F03 only in the backend: Register beneficiary authorization through the Central Mock. Persist the authorization and external identifier. Handle repeated authorization requests consistently. Consult the discount schedule only for authorized beneficiaries and agreements. Implement the HTTP client using the documented HMAC contract. Verify response signatures before processing responses. Handle timeouts, unavailable Central, invalid signatures and unexpected responses. Use Flyway migrations and automated integration tests. Keep the implementation simple and reuse the approved architecture. Run validations, update the documentation and AI harness, and stop for human review. Do not implement F04, commit or push."
+
+Decisions (routine assumptions open to owner review):
+- Pragmatic hexagonal layout in `backend`: `domain` (Authorization entity + Spring Data repository, ScheduledInstallment with the eligibility rule), `application` (AuthorizationService, `CentralGateway` port, failure and business exceptions), `adapter.central` (JDK `HttpClient` gateway, HmacSigner, CentralProperties), `adapter.web` (controllers, Problem Details handler). The port is the one interface; it keeps HTTP/HMAC out of the use cases.
+- HmacSigner is copied unchanged from central-mock: the applications are deployed independently, and a shared module would be extra build structure. Both copies are checked against the same `openssl` reference value.
+- HTTP client: JDK `java.net.http.HttpClient` (no new dependency), HTTP/1.1, connect timeout PT2S, request timeout PT5S (configurable). The exact request bytes are signed. The response signature is verified before the status or body is read. Mapping: connect timeout, refused connection or I/O error, and 502/503/504 map to UNAVAILABLE; request timeout maps to TIMEOUT; a bad or missing signature maps to INVALID_SIGNATURE; any other status, invalid JSON or incomplete fields map to UNEXPECTED_RESPONSE. A badly signed business error (for example 404) is not trusted as a business outcome.
+- Opt-in: a stored pair returns 200 without calling the Central. A new pair calls the Central outside any DB transaction, then inserts. Concurrent inserts resolve via the unique `(beneficiary_id, agreement_id)` constraint, and the Central returns the same ID for the pair. No automatic retry for these synchronous calls; the user can retry safely.
+- Schedule: 403 without a local authorization (the Central is not called). Otherwise the Central schedule is filtered to locally authorized agreements, with `eligible` = ABERTA and deduction date after today (JVM default time zone). Exclusion of installments in active local operations is left to F04.
+- IDs are validated as 1–20 letters, digits or hyphens, so the signed path always equals the path the Central sees. Validation is manual; no new validation dependency.
+- Errors: Problem Details with a `code` property. Technical: 504 CENTRAL_TIMEOUT, 503 CENTRAL_UNAVAILABLE, 502 CENTRAL_INVALID_SIGNATURE, 502 CENTRAL_UNEXPECTED_RESPONSE. Business: 400, 403 BENEFICIARY_NOT_AUTHORIZED, 404 AGREEMENT_NOT_FOUND. Failures are logged with the safe message only.
+
+Files: `backend/src/main/**` (V1 migration `authorizations`; domain, application and adapter classes; `application.yml` central settings), `backend/src/test/**` (Testcontainers config, JDK HttpServer Central stub, integration base class, adapter and API tests, HmacSigner test), `compose.yaml` (backend `CENTRAL_BASE_URL`, `CENTRAL_HMAC_SECRET`), `README.md`, `docs/ai-harness.md`. Central mock and frontend untouched.
+
+Commands executed and results (JAVA_HOME = Temurin 25.0.4):
+- `backend: ./mvnw -B -q compile`: success.
+- `backend: ./mvnw -B verify`: BUILD SUCCESS, Tests run: 26, Failures: 0, Errors: 0 (PortabilityApplicationTest 1, ScheduleApiTest 5, AuthorizationApiTest 6, HttpCentralGatewayTest 10, HmacSignerTest 4). Passed on the first run; `./mvnw -B test` repeated twice: 26/26 each time.
+- `docker compose --env-file .env.example config --quiet`: valid.
+- `docker compose -p f03check --env-file .env.example up -d --build --wait` (all services). Through nginx on :3000 with curl: schedule before opt-in 403 BENEFICIARY_NOT_AUTHORIZED; opt-in 201 with the Central's ID; repeat 200 with the same record; wrong agreement 404 AGREEMENT_NOT_FOUND; schedule 200 with 4 CONV-001 installments (PAR-0101 `eligible:false`, others true); DB row holds the external ID; with central-mock stopped, schedule 503 CENTRAL_UNAVAILABLE.
+- Secret mismatch: the first attempt was invalid. `up backend` also recreated central-mock with the overridden secret, so both matched and the call returned 200. Repeated with `up --no-deps backend` and a different secret: opt-in returned 502 CENTRAL_INVALID_SIGNATURE, and the backend log shows "INVALID_SIGNATURE ... (status 401)". The Central rejected the request, and its signed 401 failed verification with the backend's secret. Stack removed with `down -v --rmi local`.
+
+Limitations and gaps: no automatic retry for opt-in/schedule calls (retries with backoff are planned for operation submission and polling in F04/F05). "Today" uses the JVM default time zone. The Problem `code` values are not yet consumed by the frontend (F07). No audit events for opt-in; the specs define audit for operations (F06).
 Human review: pending.

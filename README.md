@@ -3,7 +3,7 @@
 A fullstack technical challenge simulating consent, future discount schedules and asynchronous payroll-deduction portability between creditors.
 
 ## Status
-F01 (bootstrap) and F02 (Central mock) are implemented. The portability API and frontend have no business logic yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
+F01 (bootstrap), F02 (Central mock) and F03 (opt-in and schedule query in the API) are implemented. Portability operations (F04+) and the frontend workflows (F07) are not implemented yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
 
 ## Structure
 | Path | Purpose |
@@ -34,11 +34,11 @@ Ports are bound to 127.0.0.1 only. Stop with `docker compose down`; add `-v` to 
 ## Local development
 With PostgreSQL running from Compose (`docker compose up -d postgres`) and the passwords from `.env` exported:
 ```sh
-cd backend && PORTABILITY_DB_PASSWORD=... ./mvnw spring-boot:run
+cd backend && PORTABILITY_DB_PASSWORD=... CENTRAL_HMAC_SECRET=... ./mvnw spring-boot:run
 cd central-mock && CENTRAL_DB_PASSWORD=... CENTRAL_HMAC_SECRET=... ./mvnw spring-boot:run
 cd frontend && npm install && npm run dev   # http://localhost:5173, /api is forwarded to :8080
 ```
-Configuration environment variables (defaults in each `application.yml`): `PORTABILITY_DB_URL`, `PORTABILITY_DB_USER`, `PORTABILITY_DB_PASSWORD` (required), `PORTABILITY_API_PORT`; `CENTRAL_DB_URL`, `CENTRAL_DB_USER`, `CENTRAL_DB_PASSWORD` (required), `CENTRAL_PORT`, `CENTRAL_HMAC_SECRET` (required, at least 32 bytes), `CENTRAL_DECISION_DELAY`, `CENTRAL_TIMEOUT_RESPONSE_DELAY`.
+Configuration environment variables (defaults in each `application.yml`): `PORTABILITY_DB_URL`, `PORTABILITY_DB_USER`, `PORTABILITY_DB_PASSWORD` (required), `PORTABILITY_API_PORT`, `CENTRAL_BASE_URL` (default `http://localhost:8081`), `CENTRAL_CONNECT_TIMEOUT` (PT2S), `CENTRAL_READ_TIMEOUT` (PT5S); `CENTRAL_DB_URL`, `CENTRAL_DB_USER`, `CENTRAL_DB_PASSWORD` (required), `CENTRAL_PORT`, `CENTRAL_HMAC_SECRET` (required by both applications, same value, at least 32 bytes), `CENTRAL_DECISION_DELAY`, `CENTRAL_TIMEOUT_RESPONSE_DELAY`.
 
 ## Tests and builds
 ```sh
@@ -50,6 +50,16 @@ docker compose --env-file .env.example config --quiet
 If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before running `./mvnw`.
 
 Central mock tests (28) run over real HTTP against PostgreSQL. They cover the HMAC contract (every response signature is verified), authorization, schedule access, idempotent replay and conflict, concurrent same-key submissions, concurrent reservation of one installment, eligibility rejections, confirm/reject effects on accounts, single decision, and the timeout scenario.
+
+Backend tests (26) cover the HMAC signer (same reference value as the Central's), the Central adapter against a local HTTP stub (signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses), opt-in creation, repetition and concurrency, schedule access control and filtering, and Problem Details mapping.
+
+## API (implemented so far)
+| Endpoint | Result |
+|---|---|
+| `POST /api/v1/authorizations` `{beneficiaryId, agreementId}` | `201` with `{id, beneficiaryId, agreementId, externalAuthorizationId, createdAt}`. A repeat returns `200` with the stored record and does not call the Central. `404 AGREEMENT_NOT_FOUND` |
+| `GET /api/v1/beneficiaries/{id}/schedule` | `200 [{installmentId, agreementId, amount, deductionDate, status, eligible, creditor, receivingAccount{bank, branch, account}}]`, limited to locally authorized agreements. `403 BENEFICIARY_NOT_AUTHORIZED` without opt-in (the Central is not called) |
+
+Errors are Problem Details with a `code` property. Business errors: `400` (invalid IDs: 1–20 letters, digits or hyphens), `403`, `404`. Central technical failures are separate: `504 CENTRAL_TIMEOUT`, `503 CENTRAL_UNAVAILABLE`, `502 CENTRAL_INVALID_SIGNATURE`, `502 CENTRAL_UNEXPECTED_RESPONSE`. Opt-in and schedule calls are synchronous and not retried automatically; the user can retry safely. `eligible` means `ABERTA` with a future deduction date. Exclusion of installments in active local operations comes with F04.
 
 ## Central simulation
 Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002` rejects, and `BEN-003` delays the first `202` to simulate a lost response. Confirmation changes the installments' receiving account; rejection keeps it. Delays are configurable. Full contract, HMAC canonical form, seed data and scenarios: [docs/central-mock.md](docs/central-mock.md).

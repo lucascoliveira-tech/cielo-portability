@@ -4,6 +4,8 @@ services:
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
       PORTABILITY_DB_PASSWORD: ${PORTABILITY_DB_PASSWORD:?set in .env}
+      CENTRAL_BASE_URL: http://central-mock:8081
+      CENTRAL_HMAC_SECRET: ${CENTRAL_HMAC_SECRET:?set in .env}
       CENTRAL_DB_PASSWORD: ${CENTRAL_DB_PASSWORD:?set in .env}
     ports:
       - "127.0.0.1:5432:5432"
@@ -35,6 +37,8 @@ services:
     environment:
       PORTABILITY_DB_URL: jdbc:postgresql://postgres:5432/portability
       PORTABILITY_DB_PASSWORD: ${PORTABILITY_DB_PASSWORD:?set in .env}
+      CENTRAL_BASE_URL: http://central-mock:8081
+      CENTRAL_HMAC_SECRET: ${CENTRAL_HMAC_SECRET:?set in .env}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
