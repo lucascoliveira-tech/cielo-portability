@@ -1,5 +1,7 @@
 # Architecture
 
+See the [C4-style container diagram in the README](../README.md#architecture) for the implemented deployment topology, and the [startup prompt](start-prompt.md) for a safe local launch.
+
 ## Approved baseline
 Java 25, Spring Boot 4, Maven; React + TypeScript; PostgreSQL, Spring Data JPA and Flyway; Docker Compose. JUnit, Mockito and Testcontainers for relevant automated tests.
 
