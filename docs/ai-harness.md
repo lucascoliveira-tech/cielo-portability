@@ -9,11 +9,11 @@ Primary implementation: Claude Code. Fallback: Codex when Claude usage limit is 
 - Human requested a simple, independent project; no Imperium framework or additional agent orchestration.
 - Human selected Claude Code first, Codex for continuity.
 - Source check: the original challenge includes assignee creditor, destination account, signed messages, async protocol, error display, append-only audit and tests. These are represented in the baseline.
-- No source code has been generated or executed. No build or test results exist yet.
+- At planning time, no source code had been generated or executed and no build or test results existed (see the session log below for later work).
 
 ## Handoff
-Current task: F07 — React dashboard. Status: implemented and verified locally, awaiting human review (not committed). F06 was committed by the owner as `4f10104`.
-Next action: after human review and commit, run F08 — delivery documentation (README sample workflow, Central simulation, trade-offs, future improvements) and final consistency checks.
+Current task: F08 — final validation and delivery preparation. Status: done locally, awaiting final human review (not committed). F07 was committed by the owner as `bc396e0`.
+Next action: owner's final review, then the owner commits and decides on publishing the repository (public GitHub link for delivery). No further backlog item is planned.
 
 For each implementation session append a short entry:
 - Date, tool and actual prompt (or link to a committed prompt).
@@ -190,3 +190,39 @@ Commands executed and results:
 
 Limitations and gaps: no end-to-end browser test is committed (the Chrome check was a manual, throwaway script). Event details, ineligibility reasons and the Central's rejection reason are shown as returned (English for backend-generated text). Opt-in is per agreement, so the schedule lists only authorized agreements. The list shows the newest 100 operations without pagination. Polling intervals are constants, not configurable. The idempotency key lives in component memory, so a page reload during an uncertain request starts a new logical submission (the backend's active-installment rule then prevents a duplicate operation for the same installments).
 Human review: pending.
+
+### 2026-12-20 — F08 Final validation and delivery preparation (Claude Code, Opus 5.5)
+Prompt (user): "Read AGENTS.md, all project specifications, architecture, README and AI harness documentation. Execute F08: final validation and delivery preparation. - Review the entire solution against the original requirements. - Preserve the idempotency key across page reloads using sessionStorage without storing raw account data. - Review the two lint suppressions and fix them if technically justified. - Review transaction boundaries, concurrency, HMAC verification, recovery and audit immutability. - Check for unnecessary dependencies, dead code, hardcoded secrets and sensitive logs. - Run all backend, Central Mock and frontend tests. - Validate the complete Docker Compose environment from a clean installation. - Provide reproducible smoke-test instructions covering confirmation, rejection, timeout recovery and Central unavailability. - Finalize README, architectural trade-offs, known limitations and AI harness evidence. - Report requirement coverage and actual validation results. Do not introduce new features, unnecessary abstractions or infrastructure. Stop for final human review. Do not commit, push or make the repository public."
+
+Review findings and changes:
+- Idempotency key across reloads (`frontend/src/submissionKey.ts`): one sessionStorage entry `{fingerprint, key}`. The fingerprint is a SHA-256 (Web Crypto) of the normalized payload; account data is never stored. Same payload means same key (also after a reload); the entry is cleared after `202` or `IDEMPOTENCY_KEY_CONFLICT`; an in-memory fallback is used if storage is blocked. `PortabilityForm` now awaits the key inside its in-flight guard. Honest scope: after a reload, installments already held by a persisted operation are not eligible and the operation is listed, so the stored key matters mainly when the first request never persisted or is still in flight.
+- Lint suppressions (`OperationDetail`, `OperationsPanel`): reviewed and kept. `react/set-state-in-effect` flags `load()` because it calls setters, but every setter runs after the awaited request, which is the data-fetching pattern React documents for effects. Stale responses are ignored by a request counter. Removing the suppression would need either duplicating the fetch logic in the effect or deferring it with a timer only to satisfy the rule; neither improves behavior.
+- Backend review: transaction boundaries (no transaction around HTTP; REQUESTED + event in one transaction; terminal state, reservation release and event in one transaction); concurrency (unique key, partial unique index for active installments, `FOR UPDATE SKIP LOCKED` claims, claim token + `version`, the initial insert already claimed); HMAC (requests and responses signed, response verified before reading, constant-time comparison, secret length checked); recovery (claims expire; failures never reject); audit (triggers). No defects found in these areas.
+- Removed dead or redundant code: `OperationProcessor.abbreviate` (the `OperationEvent` constructor already sanitizes and caps details at 500). Removed the unused `testcontainers-junit-jupiter` test dependency from both POMs (no `@Testcontainers`/`@Container` usage; containers come from `@ServiceConnection`). Other declared-but-unreferenced methods are exception handlers and framework overrides.
+- Secrets: the `postgres` service received `CENTRAL_HMAC_SECRET` and `CENTRAL_BASE_URL` without using them (a leftover); removed, so the HMAC secret reaches only the two applications. No secrets in tracked files besides placeholders and test-only constants. Logs contain only failure kinds and IDs.
+- Compose readiness: `up --wait` returned before Spring was ready because only PostgreSQL had a health check (the backend health request was reset right after `--wait`). Added Actuator health checks to both Java services. The JRE image has no curl/wget, so they use bash `/dev/tcp`. The backend now waits for a healthy Central and nginx for a healthy backend.
+- Smoke test: `scripts/smoke-test.sh` (curl, sed, grep, docker compose) covers unauthorized access, confirmation with identical retry and account change, rejection without account change, timeout recovery, and Central unavailability with a pending operation and recovery.
+- README rewritten for delivery: requirement coverage, architecture, run, sample workflow, smoke test, tests, API, design details (including HMAC), Central simulation, decisions and trade-offs, known limitations, future improvements, dependencies.
+
+Commands executed and results (JAVA_HOME = Temurin 25.0.4):
+- Baseline before changes: `backend ./mvnw -B -q verify` exit 0, 66 tests, 0 failures/errors; `central-mock ./mvnw -B -q verify` exit 0, 28 tests, 0 failures/errors (counts from Surefire reports).
+- After the Java cleanups: both `verify` runs exit 0 again, with 66/66 and 28/28.
+- Frontend after the sessionStorage change: the first `npm test` had 2 failures. The double-submit test asserted the call count synchronously, but `fetch` now runs after the awaited digest, and the next test failed as a consequence. I changed the test to wait for the call and to assert that exactly one request was sent after the response. Then 28/28, three consecutive runs. `npm run build` succeeded and `npm run lint` reported 0 warnings.
+- Clean installation: tracked and unignored files were copied to a scratch directory, with no `.env`, `node_modules` or `target`, and a `.env` with random values (`openssl rand`), removed afterwards.
+  - First attempt: `build --no-cache --pull` exit 0 and `up -d --wait` exit 0, but the backend health request was reset right after; this led to the health-check fix above. The stack was removed with `down -v --rmi local`.
+  - Second attempt from a fresh copy: `docker compose config --quiet` was valid, `build --no-cache --pull` exit 0 (62 s) and `up -d --wait` exit 0 (17 s), with all 4 services healthy. Health endpoints returned `UP` and the frontend 200. Variable names per container show the HMAC secret only in backend and central-mock.
+- `COMPOSE="docker compose -p f08clean" sh scripts/smoke-test.sh`, run twice: exit 0 both times (first run 51 s). Results:
+  - Unauthorized access: 403 `BENEFICIARY_NOT_AUTHORIZED`.
+  - Confirmation: identical retry returned the same operation; CONFIRMED (REQUESTED SUBMITTED CONFIRMED) and PAR-0104 moved to the new creditor.
+  - Rejection: REJECTED with the Central's reason and the account unchanged.
+  - Timeout: REQUESTED + `CENTRAL_TIMEOUT`, then CONFIRMED (REQUESTED INTEGRATION_FAILURE SUBMITTED CONFIRMED).
+  - Central stopped: schedule 503 `CENTRAL_UNAVAILABLE`; the operation stayed PENDING with `CENTRAL_UNAVAILABLE` and was CONFIRMED after restart.
+- Audit on the clean database, as the `postgres` superuser: UPDATE, DELETE and TRUNCATE on `operation_events` were all rejected by the trigger; 31 events before and after; 0 active installment reservations.
+- Browser check (headless Chrome 159 via the DevTools protocol, throwaway script outside the repository) on the clean stack:
+  - With the Central stopped, a submission showed "Central indisponível", and sessionStorage held only `{fingerprint (64 hex), key}`.
+  - After `Page.reload`, the entry was identical and contained no account, creditor or beneficiary values.
+  - With the Central back, the same submission sent the same Idempotency-Key, got `202`, and the entry was cleared. The page width at 390 px was 390.
+- Container logs (498 lines) contained 0 occurrences of the HMAC secret, the database passwords, the account numbers used or `X-Signature`, and 0 ERROR lines; the only warnings were 3 expected `Central integration failure UNAVAILABLE`. The stack was removed with `down -v --rmi local`, and the Chrome process was stopped.
+
+Limitations and gaps: see README "Known limitations" (simulation without authentication; HMAC without replay protection or rotation; indefinite retries without alerting; trigger-based append-only; no pagination; no committed browser E2E suite; per-tab key persistence). Nothing was committed, pushed or published.
+Human review: pending (final).

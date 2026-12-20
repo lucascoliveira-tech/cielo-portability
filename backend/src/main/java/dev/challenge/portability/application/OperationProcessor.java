@@ -163,7 +163,7 @@ public class OperationProcessor {
                         installments.releaseReservations(current.getId());
                         events.save(new OperationEvent(current.getId(), OperationEventType.REJECTED,
                                 OperationStatus.PENDING, OperationStatus.REJECTED,
-                                abbreviate("Rejected by the Central: " + current.getRejectionReason()), now));
+                                "Rejected by the Central: " + current.getRejectionReason(), now));
                     }
                 }
             }
@@ -177,8 +177,8 @@ public class OperationProcessor {
             Instant retryAt = now.plus(properties.retryDelay(current.getConsecutiveFailures() + 1));
             if (current.recordFailure(failure.getFailure().name(), now, retryAt)) {
                 events.save(new OperationEvent(current.getId(), OperationEventType.INTEGRATION_FAILURE, status,
-                        status, abbreviate(phase + " " + failure.getFailure() + ": " + failure.getMessage()
-                                + ". Retry at " + retryAt + "."), now));
+                        status, phase + " " + failure.getFailure() + ": " + failure.getMessage() + ". Retry at "
+                                + retryAt + ".", now));
             }
         });
     }
@@ -200,9 +200,5 @@ public class OperationProcessor {
 
     private OperationView view(PortabilityOperation operation) {
         return new OperationView(operation, installments.findByOperationIdOrderByInstallmentId(operation.getId()));
-    }
-
-    private static String abbreviate(String details) {
-        return details.length() > 500 ? details.substring(0, 500) : details;
     }
 }

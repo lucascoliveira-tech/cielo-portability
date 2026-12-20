@@ -1,115 +1,259 @@
 # Payroll Deduction Portability
 
-A fullstack technical challenge simulating consent, future discount schedules and asynchronous payroll-deduction portability between creditors.
+A fullstack technical challenge that simulates payroll-deduction (consignado) portability. A beneficiary grants consent, consults the future discount schedule, and moves selected installments to a new creditor. An external Central confirms or rejects the operation asynchronously over a signed HTTP integration.
 
-## Status
-F01 (bootstrap), F02 (Central mock), F03 (opt-in and schedule query), F04 (portability registration and idempotency), F05 (asynchronous confirmation and recovery), F06 (operation history, audit and error feedback) and F07 (React dashboard) are implemented. Delivery documentation (F08) is pending. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
+All data is fictional. The Central is an independent simulation, not a real integration.
 
-## Structure
+## Contents
+[Requirement coverage](#requirement-coverage) · [Architecture](#architecture) · [Run](#run-with-docker-compose) · [Sample workflow](#sample-workflow) · [Smoke test](#smoke-test) · [Tests](#tests-and-builds) · [API](#api) · [Design details](#design-details) · [Central simulation](#central-simulation) · [Decisions and trade-offs](#architectural-decisions-and-trade-offs) · [Known limitations](#known-limitations) · [Future improvements](#future-improvements) · [Dependencies](#dependencies) · [AI-assisted development](#ai-assisted-development)
+
+## Requirement coverage
+Requirements are summarized in [docs/specifications.md](docs/specifications.md). Each one was checked by automated tests and by the smoke test against the full Compose stack.
+
+| ID | Requirement | Implementation | Evidence |
+|---|---|---|---|
+| RF01 | Opt-in with beneficiary and agreement, persisting the Central's authorization ID | `POST /api/v1/authorizations`; repeat returns the stored record | AuthorizationApiTest (creation, repetition, concurrency); smoke test |
+| RF02 | Authorized schedule with ID, amount, date, agreement, status; denied without authorization | `GET /api/v1/beneficiaries/{id}/schedule`, `403` without opt-in; dashboard table with eligibility and current creditor | ScheduleApiTest; App.test; smoke test (403) |
+| RF03 | Select eligible installments; submit creditor and destination account | Dashboard selection and form; `POST /api/v1/operations` validates ownership and eligibility | OperationApiTest; PortabilityForm.test |
+| RF04 | Local operation, Central submission, protocol tracking; pending/confirmed/rejected shown | `REQUESTED` → `PENDING` → `CONFIRMED`/`REJECTED`; durable scheduler; dashboard polling | OperationProcessingTest; OperationDetail.test; smoke test |
+| RF05 | Receiving account changes only on confirmation | The Central transfers accounts when it confirms; rejection releases without change | Central OperationApiTest; smoke test (confirmation and rejection) |
+| RF06 | History and append-only audit with redacted details | `GET /api/v1/operations/{id}/events`; database triggers; sanitizer | OperationQueryApiTest, AuditDetailsTest; manual UPDATE/DELETE/TRUNCATE check |
+| RF07 | Technical failure feedback separated from business rejection | Problem `code`s (`CENTRAL_*` vs business codes); distinct UI alerts | errors.test, PortabilityForm.test; Problem Details assertions in the API tests; smoke test (503) |
+| RNF01 | HMAC integrity; invalid signatures rejected | HMAC-SHA256 on requests and responses, constant-time comparison | HmacSignerTest (both apps), SignatureFilterTest, HttpCentralGatewayTest |
+| RNF02 | One local and one Central operation per key, including a lost `202` | Unique key + request hash; stable Central key (operation ID); claimed initial insert | Concurrency tests in both apps; smoke test (identical retry, timeout) |
+| RNF03 | Prompt `202`, asynchronous decision, polling with backoff and Retry-After | Capped exponential backoff; Retry-After bounded to [1 s, 1 min] | OperationProcessingTest |
+| RNF04 | Distinct failure kinds, recoverable state, survives restart | Four failure kinds; failures never reject; claims expire and resume | HttpCentralGatewayTest, OperationProcessingTest (crash recovery); smoke test (Central stopped) |
+| RNF05 | Auditable transitions; append-only history | Event in the same transaction as each transition; triggers | OperationQueryApiTest |
+| RNF06 | Tests for idempotency, failures, transitions, account effects, integrity, concurrency | 66 backend, 28 Central, 28 frontend tests | [Tests](#tests-and-builds) |
+| RNF07 | README: run, decisions, libraries, simulation, trade-offs, improvements | This file | — |
+| RNF08 | Specs, architecture, agent rules, prompts and outcomes | `docs/`, `AGENTS.md`, [AI harness](docs/ai-harness.md) | — |
+
+## Architecture
+```
+Browser ──HTTP──> nginx (frontend, :3000) ──/api──> Portability API (:8080) ──signed HTTP──> Central mock (:8081)
+                                                     │                                        │
+                                                     └── PostgreSQL: database "portability"   └── database "central"
+```
 | Path | Purpose |
 |---|---|
-| `backend/` | Portability API (Spring Boot), port 8080, database `portability` |
-| `central-mock/` | Independent simulated Central (Spring Boot), port 8081, database `central`; see [contract](docs/central-mock.md) |
-| `frontend/` | React + TypeScript UI (Vite); served by nginx on port 3000 in Compose |
+| `backend/` | Portability API (Spring Boot). Pragmatic hexagonal layout: `domain` (entities, repositories), `application` (services, the `CentralGateway` port, scheduler-driven processor), `adapter.central` (signed HTTP client), `adapter.web` (REST, Problem Details), `adapter.scheduling` |
+| `central-mock/` | Independent simulated Central (Spring Boot) with its own database and scenarios; see [contract](docs/central-mock.md) |
+| `frontend/` | React + TypeScript dashboard (Vite), served by nginx |
 | `docker/postgres/init-databases.sh` | Creates the two isolated databases, each with its own owner role |
-| `compose.yaml` | PostgreSQL + the three applications |
+| `compose.yaml` | PostgreSQL and the three applications, with health checks |
+| `scripts/smoke-test.sh` | End-to-end smoke test of the running stack |
 
-One PostgreSQL instance hosts two databases. Each application connects with its own role, and neither role can connect to the other's database. Each application owns its Flyway migrations in `src/main/resources/db/migration`.
-
-## Prerequisites
-- Docker with Compose v2 (checked with Docker 29.4.2, Compose 5.1.3)
-- For local development without Docker: JDK 25 and Node.js 22+ (checked with Temurin 25.0.4 and Node 22.23.2). Maven comes with the included wrapper (`mvnw`).
+One PostgreSQL instance hosts two databases. Each application connects with its own role, and neither role can connect to the other's database. Each application owns its Flyway migrations (`src/main/resources/db/migration`).
 
 ## Run with Docker Compose
+Prerequisites: Docker with Compose v2 (checked with Docker 29.4.2, Compose 5.1.3). Nothing else is needed: the images build the Java and frontend code.
 ```sh
-cp .env.example .env   # then change the passwords and the HMAC secret
+cp .env.example .env   # replace every value with your own; the HMAC secret needs at least 32 bytes
 docker compose up -d --build --wait
 ```
-- Frontend: http://localhost:3000 (nginx forwards `/api/` to the backend)
+For example, `openssl rand -hex 32` generates a suitable secret. `--wait` returns once PostgreSQL, both Spring applications (Actuator health) and nginx are healthy.
+
+- Dashboard: http://localhost:3000 (nginx forwards `/api/` to the backend)
 - Backend health: http://localhost:8080/actuator/health
 - Central mock health: http://localhost:8081/actuator/health
 
 Ports are bound to 127.0.0.1 only. Stop with `docker compose down`; add `-v` to delete the database volume. The init script only runs when the volume is first created.
 
-## Local development
-With PostgreSQL running from Compose (`docker compose up -d postgres`) and the passwords from `.env` exported:
+### Local development
+Requires JDK 25 and Node.js 22+ (checked with Temurin 25.0.4 and Node 22.23.2); Maven comes with the wrapper (`mvnw`). With PostgreSQL from Compose (`docker compose up -d postgres`) and the values from `.env` exported:
 ```sh
-cd backend && PORTABILITY_DB_PASSWORD=... CENTRAL_HMAC_SECRET=... ./mvnw spring-boot:run
 cd central-mock && CENTRAL_DB_PASSWORD=... CENTRAL_HMAC_SECRET=... ./mvnw spring-boot:run
+cd backend && PORTABILITY_DB_PASSWORD=... CENTRAL_HMAC_SECRET=... ./mvnw spring-boot:run
 cd frontend && npm install && npm run dev   # http://localhost:5173, /api is forwarded to :8080
 ```
-Configuration environment variables (defaults in each `application.yml`): `PORTABILITY_DB_URL`, `PORTABILITY_DB_USER`, `PORTABILITY_DB_PASSWORD` (required), `PORTABILITY_API_PORT`, `CENTRAL_BASE_URL` (default `http://localhost:8081`), `CENTRAL_CONNECT_TIMEOUT` (PT2S), `CENTRAL_READ_TIMEOUT` (PT5S); `CENTRAL_DB_URL`, `CENTRAL_DB_USER`, `CENTRAL_DB_PASSWORD` (required), `CENTRAL_PORT`, `CENTRAL_HMAC_SECRET` (required by both applications, same value, at least 32 bytes), `CENTRAL_DECISION_DELAY`, `CENTRAL_TIMEOUT_RESPONSE_DELAY`.
+Configuration environment variables (defaults in each `application.yml`): `PORTABILITY_DB_URL`, `PORTABILITY_DB_USER`, `PORTABILITY_DB_PASSWORD` (required), `PORTABILITY_API_PORT`, `CENTRAL_BASE_URL` (default `http://localhost:8081`), `CENTRAL_CONNECT_TIMEOUT` (PT2S), `CENTRAL_READ_TIMEOUT` (PT5S), `OPERATIONS_CLAIM_DURATION`, `OPERATIONS_RETRY_INITIAL_DELAY`, `OPERATIONS_RETRY_MAX_DELAY`; `CENTRAL_DB_URL`, `CENTRAL_DB_USER`, `CENTRAL_DB_PASSWORD` (required), `CENTRAL_PORT`, `CENTRAL_HMAC_SECRET` (required by both applications, same value, at least 32 bytes), `CENTRAL_DECISION_DELAY` (PT10S), `CENTRAL_TIMEOUT_RESPONSE_DELAY` (PT15S).
+
+## Sample workflow
+With the stack running, open http://localhost:3000 (UI in Portuguese):
+1. **Opt-in.** Enter `BEN-001` and `CONV-001`, then press "Registrar autorização". The schedule loads automatically. "Consultar agenda" shows the schedule of an already authorized beneficiary; without opt-in it shows "Beneficiário sem autorização".
+2. **Schedule.** `PAR-0101` (already deducted) is "Não elegível" and cannot be selected; `PAR-0102..0104` are eligible. Select `PAR-0102` and `PAR-0103`; the total is shown.
+3. **Request.** Fill in the new creditor, e.g. `Banco Gama (ficticio)`, and the account, e.g. bank `903`, branch `0003`, account `12345-6`. Press "Solicitar portabilidade". The operation appears as "Pendente" with its details and events.
+4. **Decision.** About 10 s later (`CENTRAL_DECISION_DELAY`), the detail turns "Confirmada" with no reload, polling stops, and the schedule shows the new creditor for both installments.
+5. **Other outcomes.** `BEN-002`/`CONV-003` is rejected: the detail shows "Rejeição de negócio" with the Central's reason, and the installments become eligible again. For `BEN-003`/`CONV-004`, the first answer is lost: the request returns after the 5 s read timeout as "Pendente" with "Falha de integração recuperável — não é uma rejeição", is resubmitted automatically with the same key, and is confirmed.
+6. **Central down.** `docker compose stop central-mock`. "Consultar agenda" shows the technical alert "Central indisponível" with "Tentar novamente". Pending operations stay pending, with the failure shown, until `docker compose start central-mock`.
+
+## Smoke test
+`scripts/smoke-test.sh` checks the main scenarios through nginx, the same path the UI uses. It needs only `curl`, `sed`, `grep` and Docker Compose:
+```sh
+docker compose up -d --build --wait
+sh scripts/smoke-test.sh   # about 1 minute; stops and restarts central-mock during step 4
+```
+If the stack was started with other options, pass them through `COMPOSE`, e.g. `COMPOSE="docker compose -p demo" sh scripts/smoke-test.sh`. `API` and `WAIT_SECONDS` can also be overridden. It exits non-zero on the first failed check. It can be run repeatedly, because terminal operations release their installments.
+
+| Step | Scenario | Checks |
+|---|---|---|
+| 0 | Unauthorized beneficiary | `403 BENEFICIARY_NOT_AUTHORIZED` |
+| 1 | Confirmation (`BEN-001`, `PAR-0104`) | Identical retry returns the same operation; `CONFIRMED`; the schedule shows the new creditor; events `REQUESTED SUBMITTED CONFIRMED` |
+| 2 | Rejection (`BEN-002`, `PAR-0302`) | `REJECTED` with the Central's reason; the receiving account is unchanged |
+| 3 | Timeout recovery (`BEN-003`, `PAR-0402`) | First response `REQUESTED` + `CENTRAL_TIMEOUT`; confirmed after automatic resubmission; events include `INTEGRATION_FAILURE` |
+| 4 | Central unavailable | With `PENDING` work and the Central stopped: schedule `503 CENTRAL_UNAVAILABLE`; the operation stays `PENDING` with `CENTRAL_UNAVAILABLE`; after restart it is `CONFIRMED` |
 
 ## Tests and builds
 ```sh
 cd backend && ./mvnw verify        # needs Docker for Testcontainers
 cd central-mock && ./mvnw verify   # needs Docker for Testcontainers
-cd frontend && npm run build && npm run lint && npm test
+cd frontend && npm ci && npm run build && npm run lint && npm test
 docker compose --env-file .env.example config --quiet
 ```
 If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before running `./mvnw`.
 
-Central mock tests (28) run over real HTTP against PostgreSQL. They cover the HMAC contract (every response signature is verified), authorization, schedule access, idempotent replay and conflict, concurrent same-key submissions, concurrent reservation of one installment, eligibility rejections, confirm/reject effects on accounts, single decision, and the timeout scenario.
+- **Central mock (28)**, over real HTTP against PostgreSQL:
+  - the HMAC contract, with every response signature verified;
+  - authorization and schedule access;
+  - idempotent replay and conflict, and concurrent same-key submissions;
+  - concurrent reservation of one installment and eligibility rejections;
+  - confirm/reject effects on accounts, a single decision per operation, and the timeout scenario.
+- **Backend (66)**, against PostgreSQL (Testcontainers) and a signed local HTTP stub of the Central:
+  - **Registration:** REQUESTED committed before the Central call, a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests, eligibility and authorization, and uncertain failures kept REQUESTED.
+  - **Durable processing:** timeout recovery with the same key and payload, capped backoff, bounded Retry-After, confirm/reject with reservation release, status-check failures that never reject, concurrent schedulers, the race with the initial submission, crash recovery after claim expiry, a stale worker's outcome discarded, and terminal states never reprocessed.
+  - **Central adapter:** signed requests, response verification before reading, timeout, connection refused, 5xx, and malformed or incomplete responses.
+  - **Audit:** chronological events, no sensitive data, and UPDATE/DELETE/TRUNCATE blocked in the database.
+  - **Other:** read endpoints, Problem Details codes, opt-in, and schedule access control.
+- **Frontend (28)**, with Vitest and Testing Library on jsdom, and `fetch` stubbed:
+  - the Idempotency-Key kept across retries and across a remount (page reload), with no account data in sessionStorage;
+  - a new key for a changed payload and after success, and a single request for repeated submits;
+  - business versus technical feedback;
+  - detail polling that stops at a terminal state, and chronological events;
+  - schedule eligibility and selection, the unauthorized message, and the formatting helpers.
 
-Backend tests (66) cover read endpoints and audit history (chronological events, no sensitive data, database-level append-only enforcement for UPDATE/DELETE/TRUNCATE, duplicate Central protocol handled as a recoverable failure, Problem Details with a `code` for every error), durable processing (timeout recovery with the same key and payload, capped exponential backoff, bounded Retry-After polling, confirm/reject with reservation release, status-check failures that never reject, concurrent schedulers, the race with the initial submission, crash recovery after claim expiry, discarding a stale worker's outcome, terminal states never reprocessed), operation registration (REQUESTED is committed before the Central call, signed submission with a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests, eligibility and authorization, and uncertain failures kept REQUESTED), plus the HMAC signer (same reference value as the Central's), the Central adapter against a local HTTP stub (signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses), opt-in creation, repetition and concurrency, schedule access control and filtering, and Problem Details mapping.
-
-Frontend tests (25, Vitest + Testing Library on jsdom, `fetch` stubbed) cover the Idempotency-Key kept across retries after a lost response and a technical failure, a new key for a changed payload and after success, a single request for repeated clicks, business refusals versus technical failures (Problem `code`), detail polling that stops at a terminal state, chronological events, schedule eligibility and selection, the unauthorized-beneficiary message, and the formatting helpers.
-
-## API (implemented so far)
+## API
 | Endpoint | Result |
 |---|---|
 | `POST /api/v1/authorizations` `{beneficiaryId, agreementId}` | `201` with `{id, beneficiaryId, agreementId, externalAuthorizationId, createdAt}`. A repeat returns `200` with the stored record and does not call the Central. `404 AGREEMENT_NOT_FOUND` |
 | `GET /api/v1/beneficiaries/{id}/schedule` | `200 [{installmentId, agreementId, amount, deductionDate, status, eligible, creditor, receivingAccount{bank, branch, account}}]`, limited to locally authorized agreements. `403 BENEFICIARY_NOT_AUTHORIZED` without opt-in (the Central is not called) |
+| `POST /api/v1/operations` + `Idempotency-Key` `{beneficiaryId, installmentIds[], assigneeCreditor, destinationAccount{bank, branch, account}}` | `202` with the operation detail. `status` is `PENDING` when the Central accepted it, or `REQUESTED` with `lastIntegrationFailure` when the outcome is unknown. An identical retry returns the same operation without calling the Central. `409 IDEMPOTENCY_KEY_CONFLICT`, `409 INSTALLMENT_IN_ACTIVE_OPERATION` (`installmentIds`), `422 INSTALLMENT_NOT_ELIGIBLE` (`reasons`), `403` |
 | `GET /api/v1/operations[?beneficiaryId=]` | `200`: the 100 most recent operations, newest first: `{id, beneficiaryId, status, protocol, assigneeCreditor, installmentIds, totalAmount, rejectionReason, lastIntegrationFailure, createdAt, updatedAt, completedAt}`. No account data |
-| `GET /api/v1/operations/{id}` | `200`: details: status, protocol, destination account, installment snapshots (with original creditor and account), `rejectionReason`, `lastIntegrationFailure`, `consecutiveFailures`, `submissionAttempts`, `nextAttemptAt`, timestamps. `404 OPERATION_NOT_FOUND` |
+| `GET /api/v1/operations/{id}` | `200`: status, protocol, destination account, installment snapshots (with original creditor and account), `rejectionReason`, `lastIntegrationFailure`, `consecutiveFailures`, `submissionAttempts`, `nextAttemptAt`, timestamps. `404 OPERATION_NOT_FOUND` |
 | `GET /api/v1/operations/{id}/events` | `200`: audit events in write order: `{sequence, type, previousStatus, currentStatus, details, occurredAt}`. `404 OPERATION_NOT_FOUND` |
-| `POST /api/v1/operations` + `Idempotency-Key` `{beneficiaryId, installmentIds[], assigneeCreditor, destinationAccount{bank, branch, account}}` | `202` with the local operation `{id, status, protocol, installments[snapshot], lastIntegrationFailure, createdAt, updatedAt, ...}`. `status` is `PENDING` when the Central accepted it, or `REQUESTED` with `lastIntegrationFailure` when the outcome is unknown. An identical retry returns the same operation without calling the Central. `409 IDEMPOTENCY_KEY_CONFLICT`, `409 INSTALLMENT_IN_ACTIVE_OPERATION` (`installmentIds`), `422 INSTALLMENT_NOT_ELIGIBLE` (`reasons`), `403` |
 
-Errors are always Problem Details (`application/problem+json`) with a `code` property, including framework errors: `400 INVALID_REQUEST` (invalid IDs or body, missing header, malformed UUID or JSON), `404 NOT_FOUND` (unknown route), `405 METHOD_NOT_ALLOWED`. Business errors: `403`, `404`, `409`, `422`. Central technical failures are separate: `504 CENTRAL_TIMEOUT`, `503 CENTRAL_UNAVAILABLE`, `502 CENTRAL_INVALID_SIGNATURE`, `502 CENTRAL_UNEXPECTED_RESPONSE`. Opt-in and schedule calls are synchronous and not retried automatically; the user can retry safely. `eligible` means `ABERTA` with a future deduction date. Installments held by an active local operation (`REQUESTED` or `PENDING`) are also not eligible.
+Errors are always Problem Details (`application/problem+json`) with a `code`:
+- **Framework errors:** `400 INVALID_REQUEST` (invalid IDs or body, missing header, malformed UUID or JSON), `404 NOT_FOUND`, `405 METHOD_NOT_ALLOWED`.
+- **Business errors:** `403`, `404`, `409`, `422`.
+- **Central technical failures:** `504 CENTRAL_TIMEOUT`, `503 CENTRAL_UNAVAILABLE`, `502 CENTRAL_INVALID_SIGNATURE`, `502 CENTRAL_UNEXPECTED_RESPONSE`.
 
-### Portability registration (F04)
+Opt-in and schedule calls are synchronous and not retried automatically; the user can retry safely. `eligible` means `ABERTA` with a deduction date after today (UTC) and not held by an active local operation (`REQUESTED` or `PENDING`).
+
+## Design details
+### Portability registration
 1. Validate and normalize the request (trimmed text; installment order is irrelevant). Compute a SHA-256 request hash over length-prefixed fields.
-2. Look up the key. An identical request returns the stored operation; a different one is `409`.
-3. Check, without a transaction: the beneficiary's opt-in; that no installment is in an active local operation; and that each installment is in the authorized Central schedule, `ABERTA`, with a deduction date after today (UTC).
-4. Transaction 1: insert the operation as `REQUESTED`, the installment snapshots (`active = true`) and a `REQUESTED` event. Duplicates are stopped by the unique idempotency key (the request is then treated as a replay) and by a partial unique index allowing one active row per installment (`409`).
-5. Without a transaction, submit to the Central. The Idempotency-Key is the local operation ID, stable for every attempt.
-6. Transaction 2: on `202`, move to `PENDING` with the protocol and a `SUBMITTED` event. On a technical failure, stay `REQUESTED`, keep the installments reserved, and record `INTEGRATION_FAILURE` with the failure kind. The outcome may be unknown, so nothing is rejected locally.
+2. Look up the Idempotency-Key. An identical request returns the stored operation; a different one is `409`.
+3. Check, without a transaction: the beneficiary's opt-in; that no installment is in an active local operation; and that each installment is in the authorized Central schedule, `ABERTA`, with a future deduction date.
+4. **Transaction 1:** insert the operation as `REQUESTED` (already claimed by this request), the installment snapshots (`active = true`) and a `REQUESTED` event. Duplicates are stopped by two constraints:
+   - the unique idempotency key: the request is then treated as a replay;
+   - a partial unique index allowing one active row per installment: `409`.
+5. Without a transaction, submit to the Central. The Central Idempotency-Key is the local operation ID, stable for every attempt.
+6. **Transaction 2:**
+   - On `202`, move to `PENDING` with the protocol and a `SUBMITTED` event.
+   - On a technical failure, stay `REQUESTED` with installments reserved, and record `INTEGRATION_FAILURE`. The outcome may be unknown, so nothing is rejected locally.
 
-Operations use optimistic locking (`version`); every transition is conditional. All timestamps come from a UTC clock with microsecond ticks, and Hibernate's JDBC time zone is UTC.
+Operations use optimistic locking (`version`), and every transition is conditional. Timestamps come from a UTC clock with microsecond ticks, and Hibernate's JDBC time zone is UTC.
 
-### Asynchronous confirmation and recovery (F05)
-A Spring `@Scheduled` task (every second) drives active operations. Its state lives in PostgreSQL, so no extra infrastructure is needed and work survives restarts.
-- **Claims:** a short transaction selects due, unclaimed (or expired-claim) `REQUESTED`/`PENDING` rows with `FOR UPDATE SKIP LOCKED` and stamps a `claim_token` + `claimed_until`. The Central call runs without a transaction. The outcome is committed only if the claim is still held (plus `version`), otherwise it is discarded. The initial request inserts its operation already claimed, so the scheduler never submits it concurrently. After a crash or restart the claim expires and another run resumes the work.
-- **`REQUESTED`:** resubmits the stored payload (sorted installments) with the same Central Idempotency-Key (the operation ID). A `202` moves it to `PENDING`.
-- **`PENDING`:** polls `GET /operacoes-portabilidade/{protocol}`. The next check uses `Retry-After` bounded to [1 s, 1 min], or 2 s. `CONFIRMADA`/`REJEITADA` commit `CONFIRMED`/`REJECTED` (with the reason), release the installment reservations and append the event in one transaction.
-- **Failures** (timeout, unavailable, invalid signature, unexpected response, unknown protocol or status) leave the status unchanged, append `INTEGRATION_FAILURE`, and schedule a retry with backoff `initial-delay × multiplier^(n−1)`, capped at `max-delay` (2 s, 4 s, 8 s … 1 min). They are retried indefinitely and never become a rejection. Signatures are verified before any response is read, and a status response must name the requested protocol.
+### Asynchronous confirmation and recovery
+A Spring `@Scheduled` task (every second) drives active operations. Its state lives in PostgreSQL, so work survives restarts without extra infrastructure.
+- **Claims:**
+  - A short transaction selects due, unclaimed (or expired-claim) `REQUESTED`/`PENDING` rows with `FOR UPDATE SKIP LOCKED` and stamps `claim_token` + `claimed_until`.
+  - The Central call runs without a transaction.
+  - The outcome commits only if the claim is still held, guarded by `version`.
+  - After a crash or restart, the claim expires (30 s) and another run resumes the work. The claim duration must exceed the connect and read timeouts; this is checked at startup.
+- **`REQUESTED`:** resubmits the stored payload with the same Central key. A `202` moves it to `PENDING`.
+- **`PENDING`:** polls `GET /operacoes-portabilidade/{protocol}`.
+  - The next check uses `Retry-After`, bounded to [1 s, 1 min], or 2 s by default.
+  - `CONFIRMADA`/`REJEITADA` commits in one transaction: `CONFIRMED`/`REJECTED` (with the reason), the reservation release and the event.
+  - A status response must name the requested protocol.
+- **Failures** (timeout, unavailable, invalid signature, unexpected response, unknown status, or a reused protocol):
+  - The status is unchanged and `INTEGRATION_FAILURE` is appended.
+  - A retry is scheduled with backoff `2 s × 2^(n−1)`, capped at 1 min.
+  - They are retried indefinitely and never become a rejection.
+- **Settings** (`operations.processing.*`): `claim-duration` (PT30S), `retry.initial-delay` (PT2S), `retry.multiplier` (2.0), `retry.max-delay` (PT1M), `polling.default-interval` (PT2S), `polling.min-interval` (PT1S), `polling.max-interval` (PT1M), `batch-size` (20), `scheduler-interval` (PT1S).
 
-- Settings (`operations.processing.*`): `claim-duration` (PT30S, must exceed the Central connect and read timeouts; checked at startup), `retry.initial-delay` (PT2S), `retry.multiplier` (2.0), `retry.max-delay` (PT1M), `polling.default-interval` (PT2S), `polling.min-interval` (PT1S), `polling.max-interval` (PT1M), `batch-size` (20), `scheduler-interval` (PT1S). Environment overrides: `OPERATIONS_CLAIM_DURATION`, `OPERATIONS_RETRY_INITIAL_DELAY`, `OPERATIONS_RETRY_MAX_DELAY`.
+### HMAC integrity
+Every request and response between the API and the Central carries `X-Signature`, an HMAC-SHA256 in lowercase hex:
+- **Requests** sign `METHOD\nPATH\nIDEMPOTENCY_KEY\nBODY`.
+- **Responses** sign `STATUS\nBODY`.
 
-### Audit history (F06)
-- Events: `REQUESTED`, `SUBMITTED`, `INTEGRATION_FAILURE`, `CONFIRMED`, `REJECTED`, each written in the same transaction as the state change. A database identity column (`sequence_number`) defines their order; it is global, so one operation's sequence can have gaps.
-- Append-only at the database level: triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `operation_events`. This applies to every role, including the table owner. A superuser or the owner can still drop the trigger; production would separate the migration owner from a restricted application role.
-- Safe details: messages are purpose-built (installment IDs, protocol, failure kind and a safe message, the Central's rejection reason) and never include accounts, payloads, secrets or signatures. A sanitizer also removes control characters, masks hexadecimal runs of 32+ characters (HMAC-like values) and caps the length at 500.
-- A Central protocol already assigned to another operation is recorded as `INTEGRATION_FAILURE` (`UNEXPECTED_RESPONSE`). The operation stays `REQUESTED` and is retried with backoff instead of failing with HTTP 500.
+Both sides verify in constant time (`MessageDigest.isEqual`) before reading anything. The Central refuses unsigned or invalid requests with `401`. The API treats an invalid response signature as `CENTRAL_INVALID_SIGNATURE`, never as a business result. The secret comes only from the environment and must have at least 32 bytes. Contract and reference vector: [docs/central-mock.md](docs/central-mock.md).
 
-## Dashboard (F07)
-Portuguese UI at http://localhost:3000, in one page: 1) opt-in per agreement and schedule lookup; 2) schedule with agreement, amount, deduction date, status, current creditor and account, and eligibility (only eligible rows can be selected); 3) portability request with the new creditor and destination account; 4) operation list with details, installment snapshots and the event history.
-- Idempotency: the key (`crypto.randomUUID()`) belongs to one logical submission, identified by its normalized payload. It is kept for retries ("Tentar novamente" or another click) after a lost response or a technical failure, replaced when the payload changes, and discarded after a `202`. A ref blocks a second submission while one is in flight, and the button is disabled.
-- Status: `REQUESTED` and `PENDING` are both shown as "Pendente". The detail polls every 3 s and the list every 5 s while something is pending; polling stops at `CONFIRMED`/`REJECTED`. A terminal transition refreshes the schedule and the list.
-- Feedback: business refusals (4xx codes such as `INSTALLMENT_NOT_ELIGIBLE`, `BENEFICIARY_NOT_AUTHORIZED`) appear as a red "Solicitação recusada" alert without a retry. Technical failures (`CENTRAL_*`, 5xx, no response) appear as a dashed amber "Falha técnica — é seguro tentar novamente" alert with a retry. An operation with `lastIntegrationFailure` is marked "Falha de integração recuperável — não é uma rejeição", while a Central rejection shows "Rejeição de negócio" and its reason.
-- State: React hooks and `fetch` only; no router or state library. Styling is plain CSS (responsive grid, horizontally scrolling tables on small screens, visible focus, status conveyed by text and not only by color).
+### Audit history
+- **Events:** `REQUESTED`, `SUBMITTED`, `INTEGRATION_FAILURE`, `CONFIRMED` and `REJECTED`, each written in the same transaction as its state change. A database identity column (`sequence_number`) orders them. It is global, so one operation's sequence can have gaps.
+- **Append-only in the database:** triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `operation_events` for every role. A role able to drop triggers could still bypass this (see [Known limitations](#known-limitations)).
+- **Safe details:** messages are purpose-built and never include accounts, payloads, secrets or signatures. They hold installment IDs, the protocol, the failure kind and a safe message, or the Central's reason. A sanitizer also removes control characters, masks hexadecimal runs of 32+ characters and caps the length at 500.
+
+### Dashboard
+One Portuguese page with four sections:
+1. opt-in per agreement and schedule lookup;
+2. the schedule with eligibility, where only eligible rows can be selected;
+3. the request form: new creditor and destination account;
+4. operations, with details, installment snapshots and the event history.
+
+- **Idempotency:** a key (`crypto.randomUUID()`) belongs to one logical submission, identified by a SHA-256 fingerprint of the normalized payload.
+  - The key and the fingerprint are kept in `sessionStorage`, never the account data. A retry ("Tentar novamente", another click, or a resubmission after a page reload in the same tab) reuses the key.
+  - The key changes when the payload changes, and it is cleared after `202` or on `IDEMPOTENCY_KEY_CONFLICT`.
+  - An in-flight guard and a disabled button prevent double submission.
+- **Status:** `REQUESTED` and `PENDING` both display as "Pendente". The detail polls every 3 s and the list every 5 s while something is pending, without overlapping requests. Polling stops at `CONFIRMED`/`REJECTED`, and a terminal transition refreshes the list and schedule.
+- **Feedback:**
+  - Business refusals appear as a red "Solicitação recusada" alert, with no retry.
+  - Technical failures (`CENTRAL_*`, 5xx, no response) appear as a dashed amber "Falha técnica — é seguro tentar novamente" alert, with a retry.
+  - Pending operations with a failure show "Falha de integração recuperável — não é uma rejeição". Central rejections show "Rejeição de negócio" with the reason.
+- **Implementation:** React hooks and `fetch`; no router or state library. Plain responsive CSS, labelled controls, live regions, visible focus, and text badges, so status never relies on color alone.
 
 ## Central simulation
-Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002` rejects, and `BEN-003` delays the first `202` to simulate a lost response. Confirmation changes the installments' receiving account; rejection keeps it. Delays are configurable. Full contract, HMAC canonical form, seed data and scenarios: [docs/central-mock.md](docs/central-mock.md).
+Outcomes are deterministic per seeded beneficiary:
+- `BEN-001` confirms (`CONV-001`, `CONV-002`).
+- `BEN-002` rejects (`CONV-003`).
+- `BEN-003` delays its first `202` beyond the API read timeout after committing it (`CONV-004`). This simulates a lost response; the replay with the same key returns the original protocol immediately.
 
-## Dependency versions
+Decisions happen `CENTRAL_DECISION_DELAY` after acceptance (default 10 s). Confirmation transfers the installments' receiving account to the new creditor; rejection keeps it. Ineligible requests are accepted with `202` and rejected immediately with a reason. Unavailability is simulated by stopping the container. Seed data, endpoints and the HMAC contract: [docs/central-mock.md](docs/central-mock.md).
+
+## Architectural decisions and trade-offs
+| Decision | Why | Cost / trade-off |
+|---|---|---|
+| Durable database-backed scheduler (claims with `SKIP LOCKED`, leases, `version`) instead of a message broker | Recovery after restarts and safe concurrency with no extra infrastructure | Polling latency (1 s tick) and claim rules to maintain; throughput is bounded by the database |
+| `REQUESTED` committed before the Central call; the Central key is the local operation ID | A lost `202` is recoverable: resubmission with the same key returns the same protocol | An operation can stay `REQUESTED` while the Central is unreachable; it is retried, never rejected |
+| No database transaction around HTTP calls | No connection held during remote latency; short locks | Outcomes must be guarded by the claim token and `version` |
+| Uncertain failures retried indefinitely with capped backoff | Never fabricates a rejection after an unknown outcome | No dead-letter or alerting; a permanently broken integration retries every minute |
+| Independent Central mock over real HTTP with its own database | Real network, signature and fault boundaries; deterministic scenarios | A second application to run; not a model of a real Central |
+| HMAC header instead of a body signature field (allowed adaptation) | Covers method, path, key and raw body for requests and responses; simple to verify | Shared secret, no replay window or key rotation |
+| One PostgreSQL instance, two databases and roles | Logical isolation with a light footprint | Not physical isolation |
+| Database triggers for append-only audit | Enforced for every role, not only application code | Bypassed by a role able to drop triggers |
+| Eligibility checked against the Central's schedule at submission | The Central is the source of truth for installments | Opt-in, schedule and submission need the Central to be available |
+| Tests with Testcontainers and a signed HTTP stub rather than mocks | Exercise SQL constraints, locking and the real HTTP/HMAC path | Docker required; slower than unit tests. Mockito (from the approved baseline) turned out unnecessary |
+| Frontend without router or state library | One page with local state; fewer dependencies | State lives in `App` and components; a larger UI would need more structure |
+
+## Known limitations
+- Simulation only: no real Central, authentication or user identity. The dashboard is open to anyone who can reach `127.0.0.1:3000`, and the API trusts the beneficiary ID it receives.
+- HMAC uses one shared secret, with no timestamp or nonce (no replay protection) and no rotation. `Retry-After` is not covered by the signature; its value is bounded instead.
+- Opt-in is per agreement, and the schedule lists only authorized agreements. There is no revocation.
+- The list returns the newest 100 operations without pagination. Polling intervals in the UI are fixed.
+- Failures are retried indefinitely, with no dead-letter queue, metrics or alerting.
+- Audit append-only enforcement relies on triggers; production would separate the migration owner from a restricted application role.
+- Event details, ineligibility reasons and the Central's rejection reason are shown as returned by the API (English for API-generated text) under Portuguese summaries.
+- The browser keeps the idempotency key per tab (`sessionStorage`); another tab or a new browser session starts a new logical submission. The backend still prevents two active operations for the same installment. After a reload, installments already held by the stored operation are shown as not eligible, and the operation appears in the list.
+- The stored fingerprint is an unsalted SHA-256 of the payload. It contains no account data, but low-entropy fields could in principle be guessed by someone with access to that browser tab's storage.
+- `crypto.randomUUID` and `crypto.subtle` need a secure context (HTTPS or `localhost`), which is how the stack is exposed.
+- No end-to-end browser test is committed. The browser checks recorded in the AI harness were run with a throwaway script.
+
+## Future improvements
+- Authentication and authorization for the dashboard and API, binding the beneficiary to the authenticated user.
+- HMAC with timestamp and nonce (replay protection), key identifiers for rotation, or mTLS; secrets from a secret manager.
+- A dead-letter state after a retry budget, with metrics (pending age, failure rate), alerting and structured logs with correlation IDs.
+- Pagination and filters for operations; Server-Sent Events instead of polling if latency matters.
+- Separate migration and application database roles; read-only audit role.
+- Consent revocation and expiry; Central webhooks as an alternative to polling.
+- A committed browser end-to-end suite (e.g. Playwright) running against Compose in CI.
+
+## Dependencies
 | Dependency | Version | Rationale |
 |---|---|---|
 | Spring Boot (parent/BOM) | 4.2.1 | Latest stable 4.x; manages the versions below |
 | Starters | webmvc, data-jpa, flyway, actuator | REST, JPA, migrations, health endpoint |
 | Flyway (+ `flyway-database-postgresql`) | 12.11.0 | Managed by Boot; PostgreSQL support is a separate module |
 | PostgreSQL JDBC driver | 42.7.15 | Managed by Boot |
-| Testcontainers (`testcontainers-postgresql`, `-junit-jupiter`) | 2.0.5 | Managed by Boot; tests run against real PostgreSQL |
+| Testcontainers (`testcontainers-postgresql`) + `spring-boot-testcontainers` | 2.0.5 | Managed by Boot; tests run against real PostgreSQL |
 | Maven wrapper / Maven | 3.3.4 / 3.9.12 | Reproducible builds without a local Maven |
 | PostgreSQL image | 18-alpine | Current major version |
 | React / React DOM | 19.3.1 | From the official `create-vite` 9.4.1 `react-ts` template |
@@ -120,4 +264,7 @@ Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002`
 | `@testing-library/react` / `@testing-library/dom` | 16.3.3 / 10.4.2 | Render components and query them by accessible role and label (dev only) |
 | Runtime images | eclipse-temurin:25-jre, node:22-alpine (build), nginx:1.29-alpine | |
 
-The README sections required at delivery (sample workflow, Central simulation, trade-offs, future improvements) will be added in F08.
+No other runtime libraries are used. The HTTP client is the JDK `HttpClient`, HMAC uses the JDK `Mac`, JSON is handled by Jackson via Boot, and the browser uses native `fetch` and Web Crypto.
+
+## AI-assisted development
+The project was implemented incrementally (F01–F08) with Claude Code under the rules in [AGENTS.md](AGENTS.md). Each backlog item was reviewed and committed by the human owner. [docs/ai-harness.md](docs/ai-harness.md) records the actual prompts, decisions, commands, results (including failures) and limitations for each step.

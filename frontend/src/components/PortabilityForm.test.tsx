@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { installment, operation } from '../test/fixtures'
 import { json, mockFetch, problem } from '../test/http'
@@ -48,10 +48,11 @@ describe('PortabilityForm', () => {
     fireEvent.submit(form)
     fireEvent.click(submitButton())
 
-    expect(calls).toHaveLength(1)
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
     expect((submitButton() as HTMLButtonElement).disabled).toBe(true)
     respond(json(202, operation()))
     await vi.waitFor(() => expect(onSubmitted).toHaveBeenCalledOnce())
+    expect(calls).toHaveLength(1)
   })
 
   it('keeps the Idempotency-Key when retrying after a lost response or a technical failure', async () => {
@@ -75,6 +76,22 @@ describe('PortabilityForm', () => {
     const keys = calls.map((call) => call.headers['Idempotency-Key'])
     expect(keys).toHaveLength(3)
     expect(new Set(keys).size).toBe(1)
+  })
+
+  it('keeps the Idempotency-Key across a page reload for the same submission', async () => {
+    const responses = [() => problem(504, 'CENTRAL_TIMEOUT'), () => json(202, operation())]
+    const calls = mockFetch(() => responses[calls.length - 1]())
+    renderForm()
+    fireEvent.click(submitButton())
+    await screen.findByText('A Central não respondeu a tempo')
+
+    // A reload discards the component state; only sessionStorage remains.
+    cleanup()
+    const onSubmitted = renderForm()
+    fireEvent.click(submitButton())
+
+    await vi.waitFor(() => expect(onSubmitted).toHaveBeenCalledOnce())
+    expect(calls[1].headers['Idempotency-Key']).toBe(calls[0].headers['Idempotency-Key'])
   })
 
   it('uses a new Idempotency-Key when the payload changes and after a successful submission', async () => {

@@ -4,8 +4,6 @@ services:
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
       PORTABILITY_DB_PASSWORD: ${PORTABILITY_DB_PASSWORD:?set in .env}
-      CENTRAL_BASE_URL: http://central-mock:8081
-      CENTRAL_HMAC_SECRET: ${CENTRAL_HMAC_SECRET:?set in .env}
       CENTRAL_DB_PASSWORD: ${CENTRAL_DB_PASSWORD:?set in .env}
     ports:
       - "127.0.0.1:5432:5432"
@@ -31,6 +29,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # The JRE image has no curl/wget: bash asks Actuator for the health status over /dev/tcp.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
 
   backend:
     build: ./backend
@@ -45,14 +50,22 @@ services:
       postgres:
         condition: service_healthy
       central-mock:
-        condition: service_started
+        condition: service_healthy
+    # The JRE image has no curl/wget: bash asks Actuator for the health status over /dev/tcp.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
 
   frontend:
     build: ./frontend
     ports:
       - "127.0.0.1:3000:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres-data:

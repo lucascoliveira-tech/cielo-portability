@@ -2,7 +2,7 @@ import { useRef, useState, type FormEvent } from 'react'
 import { api, type Installment, type Operation, type PortabilityRequest } from '../api'
 import { describeError, type Feedback } from '../errors'
 import { formatMoney, sumMoney } from '../format'
-import { keyFor, type SubmissionKey } from '../submissionKey'
+import { clearSubmissionKey, keyFor } from '../submissionKey'
 import { ErrorAlert } from './ErrorAlert'
 
 type Props = {
@@ -12,8 +12,9 @@ type Props = {
 }
 
 /**
- * Sends one logical submission with one Idempotency-Key: the key is kept while the payload is unchanged, so a retry
- * after a lost response or a technical failure reaches the same operation instead of creating another one.
+ * Sends one logical submission with one Idempotency-Key: the key is kept (in sessionStorage, also across a reload)
+ * while the payload is unchanged, so a retry after a lost response or a technical failure reaches the same operation
+ * instead of creating another one.
  */
 export function PortabilityForm({ beneficiaryId, selected, onSubmitted }: Props) {
   const [creditor, setCreditor] = useState('')
@@ -22,7 +23,6 @@ export function PortabilityForm({ beneficiaryId, selected, onSubmitted }: Props)
   const [account, setAccount] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<Feedback | null>(null)
-  const submissionKey = useRef<SubmissionKey | null>(null)
   const inFlight = useRef(false)
 
   const total = sumMoney(selected.map((installment) => installment.amount))
@@ -39,18 +39,17 @@ export function PortabilityForm({ beneficiaryId, selected, onSubmitted }: Props)
       assigneeCreditor: creditor.trim(),
       destinationAccount: { bank: bank.trim(), branch: branch.trim(), account: account.trim() },
     }
-    const key = keyFor(submissionKey.current, request)
-    submissionKey.current = key
     try {
-      const operation = await api.submitOperation(key.key, request)
-      submissionKey.current = null
+      const key = await keyFor(request)
+      const operation = await api.submitOperation(key, request)
+      clearSubmissionKey()
       onSubmitted(operation)
     } catch (caught) {
       const feedback = describeError(caught)
       // Technical failures keep the key so "Tentar novamente" repeats the same submission. A changed payload gets a
       // new key anyway; a key the API reports as conflicting is dropped.
       if (feedback.code === 'IDEMPOTENCY_KEY_CONFLICT') {
-        submissionKey.current = null
+        clearSubmissionKey()
       }
       setError(feedback)
     } finally {
