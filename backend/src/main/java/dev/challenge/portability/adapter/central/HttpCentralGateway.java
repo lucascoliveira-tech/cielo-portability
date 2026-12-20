@@ -9,6 +9,7 @@ import dev.challenge.portability.application.AgreementNotFoundException;
 import dev.challenge.portability.application.BeneficiaryNotAuthorizedException;
 import dev.challenge.portability.application.CentralGateway;
 import dev.challenge.portability.application.CentralIntegrationException;
+import dev.challenge.portability.application.CentralOperationStatus;
 import dev.challenge.portability.application.CentralSubmission;
 import dev.challenge.portability.domain.ReceivingAccount;
 import dev.challenge.portability.domain.ScheduledInstallment;
@@ -25,6 +26,7 @@ import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.JacksonException;
@@ -36,6 +38,9 @@ import tools.jackson.databind.json.JsonMapper;
  */
 @Component
 class HttpCentralGateway implements CentralGateway {
+
+    /** Protocols become part of a signed path, so they must need no URL encoding. */
+    private static final Pattern PROTOCOL = Pattern.compile("[A-Za-z0-9-]{1,100}");
 
     private final HttpClient http;
     private final String baseUrl;
@@ -99,10 +104,40 @@ class HttpCentralGateway implements CentralGateway {
             throw unexpectedStatus(reply.status());
         }
         String protocol = read(reply.body(), ProtocolReply.class).protocolo();
-        if (protocol == null || protocol.isBlank() || protocol.length() > 100) {
+        if (protocol == null || !PROTOCOL.matcher(protocol).matches()) {
             throw new CentralIntegrationException(UNEXPECTED_RESPONSE, "Central protocol is invalid");
         }
         return protocol;
+    }
+
+    /**
+     * 200 with PENDENTE, CONFIRMADA or REJEITADA; 204 is also accepted as pending (contract alternative). The
+     * response must name the requested protocol, so a validly signed response for another operation is not applied.
+     */
+    @Override
+    public CentralOperationStatus operationStatus(String protocol) {
+        if (!PROTOCOL.matcher(protocol).matches()) {
+            throw new IllegalArgumentException("Invalid protocol");
+        }
+        Reply reply = send("GET", "/operacoes-portabilidade/" + protocol, null, new byte[0]);
+        if (reply.status() == 204) {
+            return new CentralOperationStatus(CentralOperationStatus.State.PENDING, null, reply.retryAfter());
+        }
+        if (reply.status() != 200) {
+            throw unexpectedStatus(reply.status());
+        }
+        StatusReply status = read(reply.body(), StatusReply.class);
+        if (!protocol.equals(status.protocolo())) {
+            throw new CentralIntegrationException(UNEXPECTED_RESPONSE, "Central status names another protocol");
+        }
+        CentralOperationStatus.State state = switch (String.valueOf(status.status())) {
+            case "PENDENTE" -> CentralOperationStatus.State.PENDING;
+            case "CONFIRMADA" -> CentralOperationStatus.State.CONFIRMED;
+            case "REJEITADA" -> CentralOperationStatus.State.REJECTED;
+            default -> throw new CentralIntegrationException(UNEXPECTED_RESPONSE, "Central status is unknown");
+        };
+        return new CentralOperationStatus(state, status.motivoRejeicao(),
+                state == CentralOperationStatus.State.PENDING ? reply.retryAfter() : null);
     }
 
     private Reply send(String method, String path, String idempotencyKey, byte[] body) {
@@ -136,7 +171,8 @@ class HttpCentralGateway implements CentralGateway {
             throw new CentralIntegrationException(INVALID_SIGNATURE,
                     "Central response signature is missing or invalid (status " + response.statusCode() + ")");
         }
-        return new Reply(response.statusCode(), responseBody);
+        return new Reply(response.statusCode(), responseBody,
+                response.headers().firstValue("Retry-After").orElse(null));
     }
 
     private static CentralIntegrationException unexpectedStatus(int status) {
@@ -145,7 +181,16 @@ class HttpCentralGateway implements CentralGateway {
                 : new CentralIntegrationException(UNEXPECTED_RESPONSE, "Central answered unexpected status " + status);
     }
 
-    private record Reply(int status, byte[] body) {
+    /** @param retryAfterHeader raw Retry-After; it is not covered by the signature, so callers bound its use */
+    private record Reply(int status, byte[] body, String retryAfterHeader) {
+
+        /** Retry-After in delay-seconds form; other forms are ignored. */
+        Duration retryAfter() {
+            if (retryAfterHeader == null || !retryAfterHeader.strip().matches("\\d{1,9}")) {
+                return null;
+            }
+            return Duration.ofSeconds(Long.parseLong(retryAfterHeader.strip()));
+        }
     }
 
     private <T> T read(byte[] body, Class<T> type) {
@@ -171,6 +216,9 @@ class HttpCentralGateway implements CentralGateway {
     }
 
     private record ProtocolReply(String protocolo) {
+    }
+
+    private record StatusReply(String protocolo, String status, String motivoRejeicao) {
     }
 
     private record AccountItem(String banco, String agencia, String conta) {

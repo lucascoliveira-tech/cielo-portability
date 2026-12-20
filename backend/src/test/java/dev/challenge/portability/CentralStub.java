@@ -102,6 +102,7 @@ public final class CentralStub implements AutoCloseable {
             exchange.getResponseHeaders().add(HmacSigner.HEADER, signature);
         }
         exchange.getResponseHeaders().add("Content-Type", "application/json");
+        reply.headers().forEach((name, value) -> exchange.getResponseHeaders().add(name, value));
         try {
             exchange.sendResponseHeaders(reply.status(), body.length == 0 ? -1 : body.length);
             try (OutputStream out = exchange.getResponseBody()) {
@@ -122,18 +123,24 @@ public final class CentralStub implements AutoCloseable {
     }
 
     /** @param signature null signs correctly, "" omits the header, any other value is sent as is */
-    public record Reply(int status, String body, Duration delay, String signature) {
+    public record Reply(int status, String body, Duration delay, String signature, Map<String, String> headers) {
 
         public static Reply json(int status, String body) {
-            return new Reply(status, body, Duration.ZERO, null);
+            return new Reply(status, body, Duration.ZERO, null, Map.of());
         }
 
         public Reply delayedBy(Duration newDelay) {
-            return new Reply(status, body, newDelay, signature);
+            return new Reply(status, body, newDelay, signature, headers);
         }
 
         public Reply signedAs(String newSignature) {
-            return new Reply(status, body, delay, newSignature);
+            return new Reply(status, body, delay, newSignature, headers);
+        }
+
+        public Reply withHeader(String name, String value) {
+            Map<String, String> newHeaders = new java.util.HashMap<>(headers);
+            newHeaders.put(name, value);
+            return new Reply(status, body, delay, signature, Map.copyOf(newHeaders));
         }
     }
 }

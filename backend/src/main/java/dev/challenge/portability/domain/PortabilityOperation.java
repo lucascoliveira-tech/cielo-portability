@@ -10,9 +10,16 @@ import jakarta.persistence.Version;
 import java.time.Instant;
 import java.util.UUID;
 
+/**
+ * Local portability operation. REQUESTED and PENDING are active and processed by whoever holds the claim
+ * ({@code claimToken} until {@code claimedUntil}); CONFIRMED and REJECTED are terminal. Every transition is
+ * conditional on the current status, and the version column rejects stale concurrent updates.
+ */
 @Entity
 @Table(name = "portability_operations")
 public class PortabilityOperation {
+
+    private static final int MAX_REJECTION_REASON = 1000;
 
     @Id
     private UUID id;
@@ -35,11 +42,21 @@ public class PortabilityOperation {
 
     private int submissionAttempts;
 
-    /** When the next Central call (submission or status check) is due. */
+    /** When the next Central call (submission or status check) is due; null once terminal. */
     private Instant nextAttemptAt;
 
-    /** Last technical failure kind, cleared when the Central accepts the operation. */
+    /** Last technical failure kind, cleared after the next successful Central exchange. */
     private String lastFailure;
+
+    private int consecutiveFailures;
+
+    private UUID claimToken;
+
+    private Instant claimedUntil;
+
+    private String rejectionReason;
+
+    private Instant completedAt;
 
     private Instant createdAt;
 
@@ -51,9 +68,10 @@ public class PortabilityOperation {
     protected PortabilityOperation() {
     }
 
-    /** A new local operation, due for submission to the Central immediately. */
+    /** A new local operation, already claimed by the request that submits it, so the scheduler leaves it alone. */
     public static PortabilityOperation requested(String idempotencyKey, String requestHash, String beneficiaryId,
-            String assigneeCreditor, ReceivingAccount destinationAccount, Instant now) {
+            String assigneeCreditor, ReceivingAccount destinationAccount, Instant now, UUID claimToken,
+            Instant claimedUntil) {
         PortabilityOperation operation = new PortabilityOperation();
         operation.id = UUID.randomUUID();
         operation.idempotencyKey = idempotencyKey;
@@ -63,37 +81,103 @@ public class PortabilityOperation {
         operation.destinationAccount = destinationAccount;
         operation.status = OperationStatus.REQUESTED;
         operation.nextAttemptAt = now;
+        operation.claimToken = claimToken;
+        operation.claimedUntil = claimedUntil;
         operation.createdAt = now;
         operation.updatedAt = now;
         return operation;
     }
 
+    public boolean isActive() {
+        return status == OperationStatus.REQUESTED || status == OperationStatus.PENDING;
+    }
+
+    public void claim(UUID token, Instant until) {
+        claimToken = token;
+        claimedUntil = until;
+    }
+
+    public boolean holdsClaim(UUID token) {
+        return isActive() && token.equals(claimToken);
+    }
+
     /** REQUESTED -> PENDING. Returns false, changing nothing, if the operation already left REQUESTED. */
-    public boolean acceptByCentral(String centralProtocol, Instant now) {
+    public boolean acceptByCentral(String centralProtocol, Instant now, Instant firstStatusCheckAt) {
         if (status != OperationStatus.REQUESTED) {
             return false;
         }
         status = OperationStatus.PENDING;
         protocol = centralProtocol;
         submissionAttempts++;
-        lastFailure = null;
-        nextAttemptAt = now;
-        updatedAt = now;
+        succeeded(now, firstStatusCheckAt);
+        return true;
+    }
+
+    /** The Central still reports the operation as pending. */
+    public boolean stillPending(Instant now, Instant nextStatusCheckAt) {
+        if (status != OperationStatus.PENDING) {
+            return false;
+        }
+        succeeded(now, nextStatusCheckAt);
         return true;
     }
 
     /**
-     * Records a failed or uncertain submission. The operation stays REQUESTED: the Central may or may not have
-     * registered it, so it is never treated as rejected. Resubmission uses the same idempotency key.
+     * Records a technical failure. The status does not change: the Central may or may not have processed the call,
+     * so a failure is never treated as a rejection. Retried at {@code retryAt} with the same idempotency key.
      */
-    public boolean recordSubmissionFailure(String failure, Instant now) {
-        if (status != OperationStatus.REQUESTED) {
+    public boolean recordFailure(String failure, Instant now, Instant retryAt) {
+        if (!isActive()) {
             return false;
         }
-        submissionAttempts++;
+        if (status == OperationStatus.REQUESTED) {
+            submissionAttempts++;
+        }
+        consecutiveFailures++;
         lastFailure = failure;
-        updatedAt = now;
+        nextAttemptAt = retryAt;
+        releaseClaim(now);
         return true;
+    }
+
+    /** PENDING -> CONFIRMED, only on the Central's confirmation. */
+    public boolean confirm(Instant now) {
+        return complete(OperationStatus.CONFIRMED, null, now);
+    }
+
+    /** PENDING -> REJECTED, only on the Central's rejection. */
+    public boolean reject(String reason, Instant now) {
+        String safeReason = reason == null || reason.isBlank() ? "No reason provided by the Central." : reason;
+        return complete(OperationStatus.REJECTED,
+                safeReason.length() > MAX_REJECTION_REASON ? safeReason.substring(0, MAX_REJECTION_REASON) : safeReason,
+                now);
+    }
+
+    private boolean complete(OperationStatus terminal, String reason, Instant now) {
+        if (status != OperationStatus.PENDING) {
+            return false;
+        }
+        status = terminal;
+        rejectionReason = reason;
+        completedAt = now;
+        consecutiveFailures = 0;
+        lastFailure = null;
+        nextAttemptAt = null;
+        releaseClaim(now);
+        return true;
+    }
+
+    private void succeeded(Instant now, Instant nextAt) {
+        consecutiveFailures = 0;
+        lastFailure = null;
+        nextAttemptAt = nextAt;
+        releaseClaim(now);
+    }
+
+    private void releaseClaim(Instant now) {
+        claimToken = null;
+        claimedUntil = null;
+        updatedAt = now;
     }
 
     /** Stable key sent to the Central for every submission attempt of this operation. */
@@ -143,6 +227,18 @@ public class PortabilityOperation {
 
     public String getLastFailure() {
         return lastFailure;
+    }
+
+    public int getConsecutiveFailures() {
+        return consecutiveFailures;
+    }
+
+    public String getRejectionReason() {
+        return rejectionReason;
+    }
+
+    public Instant getCompletedAt() {
+        return completedAt;
     }
 
     public Instant getCreatedAt() {

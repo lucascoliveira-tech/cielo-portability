@@ -25,4 +25,7 @@ public interface CentralGateway {
      * @return the Central protocol
      */
     String submitOperation(String idempotencyKey, CentralSubmission submission);
+
+    /** Current status of an operation the Central accepted. An unknown protocol is a technical failure. */
+    CentralOperationStatus operationStatus(String protocol);
 }

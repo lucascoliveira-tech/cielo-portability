@@ -39,18 +39,18 @@ public class OperationService {
     private final OperationInstallmentRepository installments;
     private final OperationEventRepository events;
     private final AuthorizationService authorizationService;
-    private final CentralGateway central;
+    private final OperationProcessor processor;
     private final TransactionTemplate transaction;
     private final Clock clock;
 
     public OperationService(PortabilityOperationRepository operations, OperationInstallmentRepository installments,
-            OperationEventRepository events, AuthorizationService authorizationService, CentralGateway central,
+            OperationEventRepository events, AuthorizationService authorizationService, OperationProcessor processor,
             TransactionTemplate transaction, Clock clock) {
         this.operations = operations;
         this.installments = installments;
         this.events = events;
         this.authorizationService = authorizationService;
-        this.central = central;
+        this.processor = processor;
         this.transaction = transaction;
         this.clock = clock;
     }
@@ -58,7 +58,8 @@ public class OperationService {
     /**
      * Idempotent registration. A known key with the same logical request returns the stored operation without
      * calling the Central again; a different request is a conflict. A new request is validated, persisted as
-     * REQUESTED, then submitted once. Uncertain failures keep it REQUESTED for later recovery (F05).
+     * REQUESTED (already claimed by this request, so the scheduler cannot submit it concurrently), then submitted
+     * once. Uncertain failures keep it REQUESTED; the scheduler retries it with backoff.
      */
     public OperationView submit(String idempotencyKey, OperationCommand command) {
         String requestHash = command.requestHash();
@@ -67,9 +68,11 @@ public class OperationService {
             return replay(existing.get(), requestHash);
         }
         List<ScheduledInstallment> selected = eligibleInstallments(command);
+        UUID claimToken = processor.newClaimToken();
         PortabilityOperation operation;
         try {
-            operation = transaction.execute(status -> register(idempotencyKey, requestHash, command, selected));
+            operation = transaction.execute(status -> register(idempotencyKey, requestHash, command, selected,
+                    claimToken));
         } catch (DataIntegrityViolationException violation) {
             if (violates(violation, IDEMPOTENCY_KEY_CONSTRAINT)) {
                 // A concurrent request with the same key committed first.
@@ -82,7 +85,7 @@ public class OperationService {
             }
             throw violation;
         }
-        return submitToCentral(operation, command.installmentIds());
+        return processor.process(new OperationProcessor.Claim(operation.getId(), claimToken));
     }
 
     private OperationView replay(PortabilityOperation operation, String requestHash) {
@@ -126,7 +129,7 @@ public class OperationService {
     }
 
     private PortabilityOperation register(String idempotencyKey, String requestHash, OperationCommand command,
-            List<ScheduledInstallment> selected) {
+            List<ScheduledInstallment> selected, UUID claimToken) {
         Set<String> alreadyActive = installments.findActiveInstallmentIds(command.installmentIds());
         if (!alreadyActive.isEmpty()) {
             throw new InstallmentInActiveOperationException(alreadyActive);
@@ -134,46 +137,14 @@ public class OperationService {
         Instant now = clock.instant();
         // Flushed first so that a concurrent duplicate key fails on the key, before any installment row.
         PortabilityOperation operation = operations.saveAndFlush(PortabilityOperation.requested(idempotencyKey,
-                requestHash, command.beneficiaryId(), command.assigneeCreditor(), command.destinationAccount(), now));
+                requestHash, command.beneficiaryId(), command.assigneeCreditor(), command.destinationAccount(), now,
+                claimToken, processor.claimExpiry(now)));
         installments.saveAllAndFlush(selected.stream()
                 .map(installment -> new OperationInstallment(operation.getId(), installment))
                 .toList());
         events.save(new OperationEvent(operation.getId(), OperationEventType.REQUESTED, null,
                 OperationStatus.REQUESTED, "Installments: " + String.join(", ", command.installmentIds()), now));
         return operation;
-    }
-
-    private OperationView submitToCentral(PortabilityOperation operation, List<String> installmentIds) {
-        CentralSubmission submission = new CentralSubmission(operation.getBeneficiaryId(), installmentIds,
-                operation.getAssigneeCreditor(), operation.getDestinationAccount());
-        UUID operationId = operation.getId();
-        try {
-            String protocol = central.submitOperation(operation.centralIdempotencyKey(), submission);
-            return transaction.execute(status -> markSubmitted(operationId, protocol));
-        } catch (CentralIntegrationException failure) {
-            return transaction.execute(status -> recordFailure(operationId, failure));
-        }
-    }
-
-    private OperationView markSubmitted(UUID operationId, String protocol) {
-        PortabilityOperation operation = operations.findById(operationId).orElseThrow();
-        Instant now = clock.instant();
-        if (operation.acceptByCentral(protocol, now)) {
-            events.save(new OperationEvent(operationId, OperationEventType.SUBMITTED, OperationStatus.REQUESTED,
-                    OperationStatus.PENDING, "Central protocol: " + protocol, now));
-        }
-        return view(operation);
-    }
-
-    private OperationView recordFailure(UUID operationId, CentralIntegrationException failure) {
-        PortabilityOperation operation = operations.findById(operationId).orElseThrow();
-        Instant now = clock.instant();
-        if (operation.recordSubmissionFailure(failure.getFailure().name(), now)) {
-            events.save(new OperationEvent(operationId, OperationEventType.INTEGRATION_FAILURE,
-                    OperationStatus.REQUESTED, OperationStatus.REQUESTED,
-                    failure.getFailure() + ": " + failure.getMessage(), now));
-        }
-        return view(operation);
     }
 
     private OperationView view(PortabilityOperation operation) {

@@ -19,6 +19,22 @@ central:
   connect-timeout: ${CENTRAL_CONNECT_TIMEOUT:PT2S}
   read-timeout: ${CENTRAL_READ_TIMEOUT:PT5S}
 
+operations:
+  processing:
+    scheduler-enabled: true
+    scheduler-interval: PT1S
+    batch-size: 20
+    # Must exceed central.connect-timeout + central.read-timeout (checked at startup).
+    claim-duration: ${OPERATIONS_CLAIM_DURATION:PT30S}
+    retry:
+      initial-delay: ${OPERATIONS_RETRY_INITIAL_DELAY:PT2S}
+      multiplier: 2.0
+      max-delay: ${OPERATIONS_RETRY_MAX_DELAY:PT1M}
+    polling:
+      default-interval: PT2S
+      min-interval: PT1S
+      max-interval: PT1M
+
 server:
   port: ${PORTABILITY_API_PORT:8080}
 

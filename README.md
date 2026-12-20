@@ -3,7 +3,7 @@
 A fullstack technical challenge simulating consent, future discount schedules and asynchronous payroll-deduction portability between creditors.
 
 ## Status
-F01 (bootstrap), F02 (Central mock), F03 (opt-in and schedule query) and F04 (portability registration and idempotency) are implemented. Automatic retry, status polling and terminal states (F05), operation history (F06) and the frontend workflows (F07) are not implemented yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
+F01 (bootstrap), F02 (Central mock), F03 (opt-in and schedule query), F04 (portability registration and idempotency) and F05 (asynchronous confirmation and recovery) are implemented. Operation history and read endpoints (F06) and the frontend workflows (F07) are not implemented yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
 
 ## Structure
 | Path | Purpose |
@@ -51,7 +51,7 @@ If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before runn
 
 Central mock tests (28) run over real HTTP against PostgreSQL. They cover the HMAC contract (every response signature is verified), authorization, schedule access, idempotent replay and conflict, concurrent same-key submissions, concurrent reservation of one installment, eligibility rejections, confirm/reject effects on accounts, single decision, and the timeout scenario.
 
-Backend tests (41) cover operation registration (REQUESTED is committed before the Central call, signed submission with a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests, eligibility and authorization, and uncertain failures kept REQUESTED), plus the HMAC signer (same reference value as the Central's), the Central adapter against a local HTTP stub (signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses), opt-in creation, repetition and concurrency, schedule access control and filtering, and Problem Details mapping.
+Backend tests (56) cover durable processing (timeout recovery with the same key and payload, capped exponential backoff, bounded Retry-After polling, confirm/reject with reservation release, status-check failures that never reject, concurrent schedulers, the race with the initial submission, crash recovery after claim expiry, discarding a stale worker's outcome, terminal states never reprocessed), operation registration (REQUESTED is committed before the Central call, signed submission with a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests, eligibility and authorization, and uncertain failures kept REQUESTED), plus the HMAC signer (same reference value as the Central's), the Central adapter against a local HTTP stub (signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses), opt-in creation, repetition and concurrency, schedule access control and filtering, and Problem Details mapping.
 
 ## API (implemented so far)
 | Endpoint | Result |
@@ -70,7 +70,15 @@ Errors are Problem Details with a `code` property. Business errors: `400` (inval
 5. Without a transaction, submit to the Central. The Idempotency-Key is the local operation ID, stable for every attempt.
 6. Transaction 2: on `202`, move to `PENDING` with the protocol and a `SUBMITTED` event. On a technical failure, stay `REQUESTED`, keep the installments reserved, and record `INTEGRATION_FAILURE` with the failure kind. The outcome may be unknown, so nothing is rejected locally.
 
-Operations use optimistic locking (`version`); every transition is conditional. All timestamps come from a UTC clock with microsecond ticks, and Hibernate's JDBC time zone is UTC. Recovering `REQUESTED` operations (resubmission with backoff) and polling `PENDING` ones are F05.
+Operations use optimistic locking (`version`); every transition is conditional. All timestamps come from a UTC clock with microsecond ticks, and Hibernate's JDBC time zone is UTC.
+
+### Asynchronous confirmation and recovery (F05)
+A Spring `@Scheduled` task (every second) drives active operations. Its state lives in PostgreSQL, so no extra infrastructure is needed and work survives restarts.
+- **Claims:** a short transaction selects due, unclaimed (or expired-claim) `REQUESTED`/`PENDING` rows with `FOR UPDATE SKIP LOCKED` and stamps a `claim_token` + `claimed_until`. The Central call runs without a transaction. The outcome is committed only if the claim is still held (plus `version`), otherwise it is discarded. The initial request inserts its operation already claimed, so the scheduler never submits it concurrently. After a crash or restart the claim expires and another run resumes the work.
+- **`REQUESTED`:** resubmits the stored payload (sorted installments) with the same Central Idempotency-Key (the operation ID). A `202` moves it to `PENDING`.
+- **`PENDING`:** polls `GET /operacoes-portabilidade/{protocol}`. The next check uses `Retry-After` bounded to [1 s, 1 min], or 2 s. `CONFIRMADA`/`REJEITADA` commit `CONFIRMED`/`REJECTED` (with the reason), release the installment reservations and append the event in one transaction.
+- **Failures** (timeout, unavailable, invalid signature, unexpected response, unknown protocol or status) leave the status unchanged, append `INTEGRATION_FAILURE`, and schedule a retry with backoff `initial-delay × multiplier^(n−1)`, capped at `max-delay` (2 s, 4 s, 8 s … 1 min). They are retried indefinitely and never become a rejection. Signatures are verified before any response is read, and a status response must name the requested protocol.
+- Settings (`operations.processing.*`): `claim-duration` (PT30S, must exceed the Central connect and read timeouts; checked at startup), `retry.initial-delay` (PT2S), `retry.multiplier` (2.0), `retry.max-delay` (PT1M), `polling.default-interval` (PT2S), `polling.min-interval` (PT1S), `polling.max-interval` (PT1M), `batch-size` (20), `scheduler-interval` (PT1S). Environment overrides: `OPERATIONS_CLAIM_DURATION`, `OPERATIONS_RETRY_INITIAL_DELAY`, `OPERATIONS_RETRY_MAX_DELAY`.
 
 ## Central simulation
 Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002` rejects, and `BEN-003` delays the first `202` to simulate a lost response. Confirmation changes the installments' receiving account; rejection keeps it. Delays are configurable. Full contract, HMAC canonical form, seed data and scenarios: [docs/central-mock.md](docs/central-mock.md).
