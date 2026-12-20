@@ -17,4 +17,12 @@ public interface CentralGateway {
 
     /** @throws BeneficiaryNotAuthorizedException when the Central has no authorization for the beneficiary */
     List<ScheduledInstallment> schedule(String beneficiaryId);
+
+    /**
+     * Registers a portability operation. The same idempotency key must be used for every attempt of one operation;
+     * the Central then returns the original protocol instead of creating a second operation.
+     *
+     * @return the Central protocol
+     */
+    String submitOperation(String idempotencyKey, CentralSubmission submission);
 }

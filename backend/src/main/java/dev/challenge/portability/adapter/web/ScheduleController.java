@@ -22,19 +22,17 @@ class ScheduleController {
     @GetMapping("/api/v1/beneficiaries/{beneficiaryId}/schedule")
     List<InstallmentResponse> schedule(@PathVariable String beneficiaryId) {
         Identifiers.require("beneficiaryId", beneficiaryId);
-        LocalDate today = LocalDate.now();
-        return service.authorizedSchedule(beneficiaryId).stream()
-                .map(installment -> InstallmentResponse.from(installment, today))
-                .toList();
+        return service.scheduleWithEligibility(beneficiaryId).stream().map(InstallmentResponse::from).toList();
     }
 
     record InstallmentResponse(String installmentId, String agreementId, BigDecimal amount, LocalDate deductionDate,
             String status, boolean eligible, String creditor, ReceivingAccount receivingAccount) {
 
-        static InstallmentResponse from(ScheduledInstallment installment, LocalDate today) {
+        static InstallmentResponse from(AuthorizationService.ScheduleEntry entry) {
+            ScheduledInstallment installment = entry.installment();
             return new InstallmentResponse(installment.installmentId(), installment.agreementId(),
                     installment.amount(), installment.deductionDate(), installment.status(),
-                    installment.isEligibleOn(today), installment.creditor(), installment.receivingAccount());
+                    entry.eligible(), installment.creditor(), installment.receivingAccount());
         }
     }
 }

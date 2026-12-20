@@ -15,6 +15,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 /**
  * Scriptable stand-in for the Central over real HTTP (JDK HttpServer, no extra dependency). Replies are signed
@@ -27,6 +28,8 @@ public final class CentralStub implements AutoCloseable {
     private final HmacSigner signer;
     private final Map<String, Reply> replies = new ConcurrentHashMap<>();
     private final List<Received> received = new CopyOnWriteArrayList<>();
+    private volatile Consumer<Received> onRequest = request -> {
+    };
 
     public CentralStub(String secret) {
         this.signer = new HmacSigner(secret);
@@ -52,9 +55,20 @@ public final class CentralStub implements AutoCloseable {
         return List.copyOf(received);
     }
 
+    public List<Received> received(String method, String path) {
+        return received.stream().filter(r -> r.method().equals(method) && r.path().equals(path)).toList();
+    }
+
+    /** Runs while the request is in flight, before the reply is sent. */
+    public void onRequest(Consumer<Received> hook) {
+        this.onRequest = hook;
+    }
+
     public void reset() {
         replies.clear();
         received.clear();
+        onRequest = request -> {
+        };
     }
 
     @Override
@@ -67,8 +81,10 @@ public final class CentralStub implements AutoCloseable {
         byte[] requestBody = exchange.getRequestBody().readAllBytes();
         String method = exchange.getRequestMethod();
         String path = exchange.getRequestURI().getRawPath();
-        received.add(new Received(method, path, exchange.getRequestHeaders().getFirst(HmacSigner.HEADER),
-                requestBody));
+        Received request = new Received(method, path, exchange.getRequestHeaders().getFirst(HmacSigner.HEADER),
+                exchange.getRequestHeaders().getFirst("Idempotency-Key"), requestBody);
+        received.add(request);
+        onRequest.accept(request);
         Reply reply = replies.getOrDefault(method + " " + path, Reply.json(404, "{\"status\":404}"));
         if (!reply.delay().isZero()) {
             try {
@@ -98,7 +114,7 @@ public final class CentralStub implements AutoCloseable {
         }
     }
 
-    public record Received(String method, String path, String signature, byte[] body) {
+    public record Received(String method, String path, String signature, String idempotencyKey, byte[] body) {
 
         public String bodyText() {
             return new String(body, UTF_8);

@@ -9,12 +9,14 @@ import dev.challenge.portability.application.AgreementNotFoundException;
 import dev.challenge.portability.application.BeneficiaryNotAuthorizedException;
 import dev.challenge.portability.application.CentralIntegrationException;
 import dev.challenge.portability.application.CentralIntegrationException.Failure;
+import dev.challenge.portability.application.CentralSubmission;
 import dev.challenge.portability.domain.ReceivingAccount;
 import dev.challenge.portability.domain.ScheduledInstallment;
 import java.math.BigDecimal;
 import java.net.ServerSocket;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.List;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -155,6 +157,38 @@ class HttpCentralGatewayTest {
         CENTRAL.reply("POST", "/autorizacoes", Reply.json(401, "{\"status\":401}"));
         assertFailure(() -> gateway.authorize("BEN-001", "CONV-001"), Failure.UNEXPECTED_RESPONSE);
     }
+
+    @Test
+    void submitsOperationWithSignedIdempotencyKeyAndReadsTheProtocol() {
+        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(202, "{\"protocolo\":\"proto-1\"}"));
+
+        assertThat(gateway.submitOperation("op-key-1", SUBMISSION)).isEqualTo("proto-1");
+
+        CentralStub.Received request = CENTRAL.received().getFirst();
+        assertThat(request.idempotencyKey()).isEqualTo("op-key-1");
+        assertThat(request.bodyText()).isEqualTo("{\"beneficiarioId\":\"BEN-001\",\"parcelas\":[\"PAR-0102\"],"
+                + "\"credorCessionario\":\"Banco Gama\",\"contaRecebimento\":{\"banco\":\"903\",\"agencia\":\"0003\","
+                + "\"conta\":\"30003-9\"}}");
+        assertThat(signer.verify(HmacSigner.requestMessage("POST", "/operacoes-portabilidade", "op-key-1",
+                request.body()), request.signature())).isTrue();
+        assertThat(signer.verify(HmacSigner.requestMessage("POST", "/operacoes-portabilidade", null,
+                request.body()), request.signature())).isFalse();
+    }
+
+    @Test
+    void submissionWithoutProtocolOrWithCentralConflictIsUnexpected() {
+        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(202, "{}"));
+        assertFailure(() -> gateway.submitOperation("op-key-1", SUBMISSION), Failure.UNEXPECTED_RESPONSE);
+
+        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(409, "{\"status\":409}"));
+        assertFailure(() -> gateway.submitOperation("op-key-1", SUBMISSION), Failure.UNEXPECTED_RESPONSE);
+
+        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(200, "{\"protocolo\":\"proto-1\"}"));
+        assertFailure(() -> gateway.submitOperation("op-key-1", SUBMISSION), Failure.UNEXPECTED_RESPONSE);
+    }
+
+    private static final CentralSubmission SUBMISSION = new CentralSubmission("BEN-001", List.of("PAR-0102"),
+            "Banco Gama", new ReceivingAccount("903", "0003", "30003-9"));
 
     private static void assertFailure(Runnable call, Failure failure) {
         assertThatThrownBy(call::run)

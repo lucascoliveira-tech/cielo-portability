@@ -9,6 +9,7 @@ import dev.challenge.portability.application.AgreementNotFoundException;
 import dev.challenge.portability.application.BeneficiaryNotAuthorizedException;
 import dev.challenge.portability.application.CentralGateway;
 import dev.challenge.portability.application.CentralIntegrationException;
+import dev.challenge.portability.application.CentralSubmission;
 import dev.challenge.portability.domain.ReceivingAccount;
 import dev.challenge.portability.domain.ScheduledInstallment;
 import java.io.IOException;
@@ -55,7 +56,7 @@ class HttpCentralGateway implements CentralGateway {
 
     @Override
     public String authorize(String beneficiaryId, String agreementId) {
-        Reply reply = send("POST", "/autorizacoes",
+        Reply reply = send("POST", "/autorizacoes", null,
                 json.writeValueAsBytes(new AuthorizationPayload(beneficiaryId, agreementId)));
         return switch (reply.status()) {
             case 200, 201 -> {
@@ -73,7 +74,7 @@ class HttpCentralGateway implements CentralGateway {
     /** Callers must pass an ID that needs no URL encoding, so the signed path equals the path the Central sees. */
     @Override
     public List<ScheduledInstallment> schedule(String beneficiaryId) {
-        Reply reply = send("GET", "/beneficiarios/" + beneficiaryId + "/agenda", new byte[0]);
+        Reply reply = send("GET", "/beneficiarios/" + beneficiaryId + "/agenda", null, new byte[0]);
         return switch (reply.status()) {
             case 200 -> Arrays.stream(read(reply.body(), ScheduleItem[].class))
                     .map(item -> Objects.requireNonNullElse(item, ScheduleItem.EMPTY).toDomain())
@@ -83,19 +84,42 @@ class HttpCentralGateway implements CentralGateway {
         };
     }
 
-    private Reply send(String method, String path, byte[] body) {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + path))
+    /** 202 with the protocol. The Central answers 202 even for ineligible requests and rejects them later. */
+    @Override
+    public String submitOperation(String idempotencyKey, CentralSubmission submission) {
+        ReceivingAccount account = submission.destinationAccount();
+        OperationPayload payload = new OperationPayload(submission.beneficiaryId(), submission.installmentIds(),
+                submission.assigneeCreditor(), new AccountItem(account.bank(), account.branch(), account.account()));
+        Reply reply = send("POST", "/operacoes-portabilidade", idempotencyKey, json.writeValueAsBytes(payload));
+        if (reply.status() == 409) {
+            throw new CentralIntegrationException(UNEXPECTED_RESPONSE,
+                    "Central reported an idempotency conflict for a stable operation key");
+        }
+        if (reply.status() != 202) {
+            throw unexpectedStatus(reply.status());
+        }
+        String protocol = read(reply.body(), ProtocolReply.class).protocolo();
+        if (protocol == null || protocol.isBlank() || protocol.length() > 100) {
+            throw new CentralIntegrationException(UNEXPECTED_RESPONSE, "Central protocol is invalid");
+        }
+        return protocol;
+    }
+
+    private Reply send(String method, String path, String idempotencyKey, byte[] body) {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .timeout(readTimeout)
                 .method(method, body.length == 0
                         ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofByteArray(body))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
-                .header(HmacSigner.HEADER, signer.sign(HmacSigner.requestMessage(method, path, null, body)))
-                .build();
+                .header(HmacSigner.HEADER, signer.sign(HmacSigner.requestMessage(method, path, idempotencyKey, body)));
+        if (idempotencyKey != null) {
+            request.header("Idempotency-Key", idempotencyKey);
+        }
         HttpResponse<byte[]> response;
         try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            response = http.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
         } catch (HttpConnectTimeoutException e) {
             throw new CentralIntegrationException(UNAVAILABLE, "Central connection timed out", e);
         } catch (HttpTimeoutException e) {
@@ -140,6 +164,13 @@ class HttpCentralGateway implements CentralGateway {
     }
 
     private record AuthorizationReply(String autorizacaoId) {
+    }
+
+    private record OperationPayload(String beneficiarioId, List<String> parcelas, String credorCessionario,
+            AccountItem contaRecebimento) {
+    }
+
+    private record ProtocolReply(String protocolo) {
     }
 
     private record AccountItem(String banco, String agencia, String conta) {

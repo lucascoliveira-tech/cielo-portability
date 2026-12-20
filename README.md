@@ -3,7 +3,7 @@
 A fullstack technical challenge simulating consent, future discount schedules and asynchronous payroll-deduction portability between creditors.
 
 ## Status
-F01 (bootstrap), F02 (Central mock) and F03 (opt-in and schedule query in the API) are implemented. Portability operations (F04+) and the frontend workflows (F07) are not implemented yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
+F01 (bootstrap), F02 (Central mock), F03 (opt-in and schedule query) and F04 (portability registration and idempotency) are implemented. Automatic retry, status polling and terminal states (F05), operation history (F06) and the frontend workflows (F07) are not implemented yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
 
 ## Structure
 | Path | Purpose |
@@ -51,15 +51,26 @@ If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before runn
 
 Central mock tests (28) run over real HTTP against PostgreSQL. They cover the HMAC contract (every response signature is verified), authorization, schedule access, idempotent replay and conflict, concurrent same-key submissions, concurrent reservation of one installment, eligibility rejections, confirm/reject effects on accounts, single decision, and the timeout scenario.
 
-Backend tests (26) cover the HMAC signer (same reference value as the Central's), the Central adapter against a local HTTP stub (signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses), opt-in creation, repetition and concurrency, schedule access control and filtering, and Problem Details mapping.
+Backend tests (41) cover operation registration (REQUESTED is committed before the Central call, signed submission with a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests, eligibility and authorization, and uncertain failures kept REQUESTED), plus the HMAC signer (same reference value as the Central's), the Central adapter against a local HTTP stub (signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses), opt-in creation, repetition and concurrency, schedule access control and filtering, and Problem Details mapping.
 
 ## API (implemented so far)
 | Endpoint | Result |
 |---|---|
 | `POST /api/v1/authorizations` `{beneficiaryId, agreementId}` | `201` with `{id, beneficiaryId, agreementId, externalAuthorizationId, createdAt}`. A repeat returns `200` with the stored record and does not call the Central. `404 AGREEMENT_NOT_FOUND` |
 | `GET /api/v1/beneficiaries/{id}/schedule` | `200 [{installmentId, agreementId, amount, deductionDate, status, eligible, creditor, receivingAccount{bank, branch, account}}]`, limited to locally authorized agreements. `403 BENEFICIARY_NOT_AUTHORIZED` without opt-in (the Central is not called) |
+| `POST /api/v1/operations` + `Idempotency-Key` `{beneficiaryId, installmentIds[], assigneeCreditor, destinationAccount{bank, branch, account}}` | `202` with the local operation `{id, status, protocol, installments[snapshot], lastIntegrationFailure, createdAt, updatedAt, ...}`. `status` is `PENDING` when the Central accepted it, or `REQUESTED` with `lastIntegrationFailure` when the outcome is unknown. An identical retry returns the same operation without calling the Central. `409 IDEMPOTENCY_KEY_CONFLICT`, `409 INSTALLMENT_IN_ACTIVE_OPERATION` (`installmentIds`), `422 INSTALLMENT_NOT_ELIGIBLE` (`reasons`), `403` |
 
-Errors are Problem Details with a `code` property. Business errors: `400` (invalid IDs: 1–20 letters, digits or hyphens), `403`, `404`. Central technical failures are separate: `504 CENTRAL_TIMEOUT`, `503 CENTRAL_UNAVAILABLE`, `502 CENTRAL_INVALID_SIGNATURE`, `502 CENTRAL_UNEXPECTED_RESPONSE`. Opt-in and schedule calls are synchronous and not retried automatically; the user can retry safely. `eligible` means `ABERTA` with a future deduction date. Exclusion of installments in active local operations comes with F04.
+Errors are Problem Details with a `code` property. Business errors: `400` (invalid IDs: 1–20 letters, digits or hyphens), `403`, `404`. Central technical failures are separate: `504 CENTRAL_TIMEOUT`, `503 CENTRAL_UNAVAILABLE`, `502 CENTRAL_INVALID_SIGNATURE`, `502 CENTRAL_UNEXPECTED_RESPONSE`. Opt-in and schedule calls are synchronous and not retried automatically; the user can retry safely. `eligible` means `ABERTA` with a future deduction date. Installments held by an active local operation (`REQUESTED` or `PENDING`) are also not eligible.
+
+### Portability registration (F04)
+1. Validate and normalize the request (trimmed text; installment order is irrelevant). Compute a SHA-256 request hash over length-prefixed fields.
+2. Look up the key. An identical request returns the stored operation; a different one is `409`.
+3. Check, without a transaction: the beneficiary's opt-in; that no installment is in an active local operation; and that each installment is in the authorized Central schedule, `ABERTA`, with a deduction date after today (UTC).
+4. Transaction 1: insert the operation as `REQUESTED`, the installment snapshots (`active = true`) and a `REQUESTED` event. Duplicates are stopped by the unique idempotency key (the request is then treated as a replay) and by a partial unique index allowing one active row per installment (`409`).
+5. Without a transaction, submit to the Central. The Idempotency-Key is the local operation ID, stable for every attempt.
+6. Transaction 2: on `202`, move to `PENDING` with the protocol and a `SUBMITTED` event. On a technical failure, stay `REQUESTED`, keep the installments reserved, and record `INTEGRATION_FAILURE` with the failure kind. The outcome may be unknown, so nothing is rejected locally.
+
+Operations use optimistic locking (`version`); every transition is conditional. All timestamps come from a UTC clock with microsecond ticks, and Hibernate's JDBC time zone is UTC. Recovering `REQUESTED` operations (resubmission with backoff) and polling `PENDING` ones are F05.
 
 ## Central simulation
 Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002` rejects, and `BEN-003` delays the first `202` to simulate a lost response. Confirmation changes the installments' receiving account; rejection keeps it. Delays are configurable. Full contract, HMAC canonical form, seed data and scenarios: [docs/central-mock.md](docs/central-mock.md).

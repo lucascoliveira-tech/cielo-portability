@@ -3,6 +3,9 @@ package dev.challenge.portability.adapter.web;
 import dev.challenge.portability.application.AgreementNotFoundException;
 import dev.challenge.portability.application.BeneficiaryNotAuthorizedException;
 import dev.challenge.portability.application.CentralIntegrationException;
+import dev.challenge.portability.application.IdempotencyConflictException;
+import dev.challenge.portability.application.InstallmentInActiveOperationException;
+import dev.challenge.portability.application.InstallmentNotEligibleException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -28,6 +31,27 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(BeneficiaryNotAuthorizedException.class)
     ProblemDetail notAuthorized(BeneficiaryNotAuthorizedException exception) {
         return problem(HttpStatus.FORBIDDEN, "BENEFICIARY_NOT_AUTHORIZED", exception.getMessage());
+    }
+
+    @ExceptionHandler(IdempotencyConflictException.class)
+    ProblemDetail idempotencyConflict(IdempotencyConflictException exception) {
+        return problem(HttpStatus.CONFLICT, "IDEMPOTENCY_KEY_CONFLICT", exception.getMessage());
+    }
+
+    @ExceptionHandler(InstallmentInActiveOperationException.class)
+    ProblemDetail installmentInActiveOperation(InstallmentInActiveOperationException exception) {
+        ProblemDetail problem = problem(HttpStatus.CONFLICT, "INSTALLMENT_IN_ACTIVE_OPERATION",
+                exception.getMessage());
+        problem.setProperty("installmentIds", exception.getInstallmentIds());
+        return problem;
+    }
+
+    @ExceptionHandler(InstallmentNotEligibleException.class)
+    ProblemDetail installmentNotEligible(InstallmentNotEligibleException exception) {
+        ProblemDetail problem = problem(HttpStatus.UNPROCESSABLE_CONTENT, "INSTALLMENT_NOT_ELIGIBLE",
+                exception.getMessage());
+        problem.setProperty("reasons", exception.getReasons());
+        return problem;
     }
 
     @ExceptionHandler(CentralIntegrationException.class)
