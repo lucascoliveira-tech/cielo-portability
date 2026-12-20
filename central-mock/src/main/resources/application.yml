@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: central-mock
+  datasource:
+    url: ${CENTRAL_DB_URL:jdbc:postgresql://localhost:5432/central}
+    username: ${CENTRAL_DB_USER:central}
+    password: ${CENTRAL_DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+
+server:
+  port: ${CENTRAL_PORT:8081}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health

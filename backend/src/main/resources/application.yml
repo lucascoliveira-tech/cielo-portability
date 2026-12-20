@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: portability-api
+  datasource:
+    url: ${PORTABILITY_DB_URL:jdbc:postgresql://localhost:5432/portability}
+    username: ${PORTABILITY_DB_USER:portability}
+    password: ${PORTABILITY_DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+
+server:
+  port: ${PORTABILITY_API_PORT:8080}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health

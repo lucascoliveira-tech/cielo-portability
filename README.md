@@ -3,10 +3,66 @@
 A fullstack technical challenge simulating consent, future discount schedules and asynchronous payroll-deduction portability between creditors.
 
 ## Status
-Planning baseline only. Application code, runtime configuration and automated tests are not yet implemented.
+F01 (project bootstrap) is complete: empty runnable projects, database boundaries and a health check. No business logic yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md) and [AI harness](docs/ai-harness.md).
 
-## Planned stack
-Java 25, Spring Boot 4, Maven, React, TypeScript, PostgreSQL and Docker Compose. See [specifications](docs/specifications.md), [architecture](docs/architecture.md) and [AI harness](docs/ai-harness.md).
+## Structure
+| Path | Purpose |
+|---|---|
+| `backend/` | Portability API (Spring Boot), port 8080, database `portability` |
+| `central-mock/` | Independent simulated Central (Spring Boot), port 8081, database `central` |
+| `frontend/` | React + TypeScript UI (Vite); served by nginx on port 3000 in Compose |
+| `docker/postgres/init-databases.sh` | Creates the two isolated databases, each with its own owner role |
+| `compose.yaml` | PostgreSQL + the three applications |
 
-## Bootstrap
-Initialize a Git repository in this directory and open Claude Code there. Use the F01 prompt provided with the planning handoff. The final README must replace this section with verified prerequisites, setup/run/test commands, sample workflow, library rationale, Central simulation details, trade-offs and future improvements.
+One PostgreSQL instance hosts two databases. Each application connects with its own role, and neither role can connect to the other's database. Each application owns its Flyway migrations in `src/main/resources/db/migration`.
+
+## Prerequisites
+- Docker with Compose v2 (checked with Docker 29.4.2, Compose 5.1.3)
+- For local development without Docker: JDK 25 and Node.js 22+ (checked with Temurin 25.0.4 and Node 22.23.2). Maven comes with the included wrapper (`mvnw`).
+
+## Run with Docker Compose
+```sh
+cp .env.example .env   # then change the passwords
+docker compose up -d --build --wait
+```
+- Frontend: http://localhost:3000 (nginx forwards `/api/` to the backend)
+- Backend health: http://localhost:8080/actuator/health
+- Central mock health: http://localhost:8081/actuator/health
+
+Ports are bound to 127.0.0.1 only. Stop with `docker compose down`; add `-v` to delete the database volume. The init script only runs when the volume is first created.
+
+## Local development
+With PostgreSQL running from Compose (`docker compose up -d postgres`) and the passwords from `.env` exported:
+```sh
+cd backend && PORTABILITY_DB_PASSWORD=... ./mvnw spring-boot:run
+cd central-mock && CENTRAL_DB_PASSWORD=... ./mvnw spring-boot:run
+cd frontend && npm install && npm run dev   # http://localhost:5173, /api is forwarded to :8080
+```
+Configuration environment variables (defaults in each `application.yml`): `PORTABILITY_DB_URL`, `PORTABILITY_DB_USER`, `PORTABILITY_DB_PASSWORD` (required), `PORTABILITY_API_PORT`; `CENTRAL_DB_URL`, `CENTRAL_DB_USER`, `CENTRAL_DB_PASSWORD` (required), `CENTRAL_PORT`.
+
+## Tests and builds
+```sh
+cd backend && ./mvnw verify        # needs Docker for Testcontainers
+cd central-mock && ./mvnw verify   # needs Docker for Testcontainers
+cd frontend && npm run build && npm run lint
+docker compose --env-file .env.example config --quiet
+```
+If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before running `./mvnw`.
+
+## Dependency versions
+| Dependency | Version | Rationale |
+|---|---|---|
+| Spring Boot (parent/BOM) | 4.2.1 | Latest stable 4.x; manages the versions below |
+| Starters | webmvc, data-jpa, flyway, actuator | REST, JPA, migrations, health endpoint |
+| Flyway (+ `flyway-database-postgresql`) | 12.11.0 | Managed by Boot; PostgreSQL support is a separate module |
+| PostgreSQL JDBC driver | 42.7.15 | Managed by Boot |
+| Testcontainers (`testcontainers-postgresql`, `-junit-jupiter`) | 2.0.5 | Managed by Boot; tests run against real PostgreSQL |
+| Maven wrapper / Maven | 3.3.4 / 3.9.12 | Reproducible builds without a local Maven |
+| PostgreSQL image | 18-alpine | Current major version |
+| React / React DOM | 19.3.1 | From the official `create-vite` 9.4.1 `react-ts` template |
+| Vite / `@vitejs/plugin-react` | 8.4.4 / 6.3.1 | Template default |
+| TypeScript | 7.0.2 | Template default |
+| oxlint | 1.98.0 | Template default linter |
+| Runtime images | eclipse-temurin:25-jre, node:22-alpine (build), nginx:1.29-alpine | |
+
+The README sections required at delivery (sample workflow, Central simulation, trade-offs, future improvements) will be added in F08.

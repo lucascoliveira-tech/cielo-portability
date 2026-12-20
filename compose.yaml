@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      PORTABILITY_DB_PASSWORD: ${PORTABILITY_DB_PASSWORD:?set in .env}
+      CENTRAL_DB_PASSWORD: ${CENTRAL_DB_PASSWORD:?set in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./docker/postgres/init-databases.sh:/docker-entrypoint-initdb.d/init-databases.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  central-mock:
+    build: ./central-mock
+    environment:
+      CENTRAL_DB_URL: jdbc:postgresql://postgres:5432/central
+      CENTRAL_DB_PASSWORD: ${CENTRAL_DB_PASSWORD:?set in .env}
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    build: ./backend
+    environment:
+      PORTABILITY_DB_URL: jdbc:postgresql://postgres:5432/portability
+      PORTABILITY_DB_PASSWORD: ${PORTABILITY_DB_PASSWORD:?set in .env}
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      central-mock:
+        condition: service_started
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      - backend
+
+volumes:
+  postgres-data:
