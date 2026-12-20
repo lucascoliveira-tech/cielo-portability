@@ -3,13 +3,13 @@
 A fullstack technical challenge simulating consent, future discount schedules and asynchronous payroll-deduction portability between creditors.
 
 ## Status
-F01 (project bootstrap) is complete: empty runnable projects, database boundaries and a health check. No business logic yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md) and [AI harness](docs/ai-harness.md).
+F01 (bootstrap) and F02 (Central mock) are implemented. The portability API and frontend have no business logic yet. See [specifications](docs/specifications.md), [architecture](docs/architecture.md), [Central mock contract](docs/central-mock.md) and [AI harness](docs/ai-harness.md).
 
 ## Structure
 | Path | Purpose |
 |---|---|
 | `backend/` | Portability API (Spring Boot), port 8080, database `portability` |
-| `central-mock/` | Independent simulated Central (Spring Boot), port 8081, database `central` |
+| `central-mock/` | Independent simulated Central (Spring Boot), port 8081, database `central`; see [contract](docs/central-mock.md) |
 | `frontend/` | React + TypeScript UI (Vite); served by nginx on port 3000 in Compose |
 | `docker/postgres/init-databases.sh` | Creates the two isolated databases, each with its own owner role |
 | `compose.yaml` | PostgreSQL + the three applications |
@@ -22,7 +22,7 @@ One PostgreSQL instance hosts two databases. Each application connects with its 
 
 ## Run with Docker Compose
 ```sh
-cp .env.example .env   # then change the passwords
+cp .env.example .env   # then change the passwords and the HMAC secret
 docker compose up -d --build --wait
 ```
 - Frontend: http://localhost:3000 (nginx forwards `/api/` to the backend)
@@ -35,10 +35,10 @@ Ports are bound to 127.0.0.1 only. Stop with `docker compose down`; add `-v` to 
 With PostgreSQL running from Compose (`docker compose up -d postgres`) and the passwords from `.env` exported:
 ```sh
 cd backend && PORTABILITY_DB_PASSWORD=... ./mvnw spring-boot:run
-cd central-mock && CENTRAL_DB_PASSWORD=... ./mvnw spring-boot:run
+cd central-mock && CENTRAL_DB_PASSWORD=... CENTRAL_HMAC_SECRET=... ./mvnw spring-boot:run
 cd frontend && npm install && npm run dev   # http://localhost:5173, /api is forwarded to :8080
 ```
-Configuration environment variables (defaults in each `application.yml`): `PORTABILITY_DB_URL`, `PORTABILITY_DB_USER`, `PORTABILITY_DB_PASSWORD` (required), `PORTABILITY_API_PORT`; `CENTRAL_DB_URL`, `CENTRAL_DB_USER`, `CENTRAL_DB_PASSWORD` (required), `CENTRAL_PORT`.
+Configuration environment variables (defaults in each `application.yml`): `PORTABILITY_DB_URL`, `PORTABILITY_DB_USER`, `PORTABILITY_DB_PASSWORD` (required), `PORTABILITY_API_PORT`; `CENTRAL_DB_URL`, `CENTRAL_DB_USER`, `CENTRAL_DB_PASSWORD` (required), `CENTRAL_PORT`, `CENTRAL_HMAC_SECRET` (required, at least 32 bytes), `CENTRAL_DECISION_DELAY`, `CENTRAL_TIMEOUT_RESPONSE_DELAY`.
 
 ## Tests and builds
 ```sh
@@ -48,6 +48,11 @@ cd frontend && npm run build && npm run lint
 docker compose --env-file .env.example config --quiet
 ```
 If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before running `./mvnw`.
+
+Central mock tests (28) run over real HTTP against PostgreSQL. They cover the HMAC contract (every response signature is verified), authorization, schedule access, idempotent replay and conflict, concurrent same-key submissions, concurrent reservation of one installment, eligibility rejections, confirm/reject effects on accounts, single decision, and the timeout scenario.
+
+## Central simulation
+Outcomes are deterministic per seeded beneficiary: `BEN-001` confirms, `BEN-002` rejects, and `BEN-003` delays the first `202` to simulate a lost response. Confirmation changes the installments' receiving account; rejection keeps it. Delays are configurable. Full contract, HMAC canonical form, seed data and scenarios: [docs/central-mock.md](docs/central-mock.md).
 
 ## Dependency versions
 | Dependency | Version | Rationale |

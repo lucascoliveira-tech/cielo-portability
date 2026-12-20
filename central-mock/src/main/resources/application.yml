@@ -10,6 +10,15 @@ spring:
     hibernate:
       ddl-auto: validate
 
+central:
+  # Required. At least 32 bytes, shared with the portability API.
+  hmac-secret: ${CENTRAL_HMAC_SECRET}
+  simulation:
+    decision-delay: ${CENTRAL_DECISION_DELAY:PT10S}
+    timeout-response-delay: ${CENTRAL_TIMEOUT_RESPONSE_DELAY:PT15S}
+    poll-interval: PT1S
+    scheduler-enabled: true
+
 server:
   port: ${CENTRAL_PORT:8081}
 

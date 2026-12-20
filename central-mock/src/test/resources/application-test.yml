@@ -1,0 +1,10 @@
+central:
+  hmac-secret: test-only-secret-not-used-outside-automated-tests
+  simulation:
+    decision-delay: PT0S
+    timeout-response-delay: PT2S
+    scheduler-enabled: false
+
+spring:
+  flyway:
+    clean-disabled: false

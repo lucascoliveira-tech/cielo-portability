@@ -21,6 +21,9 @@ services:
     environment:
       CENTRAL_DB_URL: jdbc:postgresql://postgres:5432/central
       CENTRAL_DB_PASSWORD: ${CENTRAL_DB_PASSWORD:?set in .env}
+      CENTRAL_HMAC_SECRET: ${CENTRAL_HMAC_SECRET:?set in .env}
+      CENTRAL_DECISION_DELAY: ${CENTRAL_DECISION_DELAY:-PT10S}
+      CENTRAL_TIMEOUT_RESPONSE_DELAY: ${CENTRAL_TIMEOUT_RESPONSE_DELAY:-PT15S}
     ports:
       - "127.0.0.1:8081:8081"
     depends_on:

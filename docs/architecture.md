@@ -26,7 +26,7 @@ Central mock (preserve suggested Portuguese field names):
 - POST /operacoes-portabilidade: beneficiarioId, parcelas (IDs), credorCessionario, contaRecebimento (banco, agencia, conta), plus integrity signature; Idempotency-Key -> 202 {protocolo}.
 - GET /operacoes-portabilidade/{protocolo} -> 200 {status: PENDENTE|CONFIRMADA|REJEITADA, motivoRejeicao}; alternatively 204 + Retry-After while pending.
 
-The challenge permits contract adaptations. Proposed simplification: use an HMAC-SHA256 signature header instead of the suggested assinatura body field; document the exact canonical encoding, sign and verify requests and responses (including empty bodies), and compare MACs in constant time. Use environment-provided shared secrets and no secrets in committed files. Preserve the same idempotency key and normalized logical payload on retries. Finalize the concrete signature contract before implementing the Central adapter.
+The challenge permits contract adaptations. Proposed simplification: use an HMAC-SHA256 signature header instead of the suggested assinatura body field; document the exact canonical encoding, sign and verify requests and responses (including empty bodies), and compare MACs in constant time. Use environment-provided shared secrets and no secrets in committed files. Preserve the same idempotency key and normalized logical payload on retries. Finalize the concrete signature contract before implementing the Central adapter. Finalized in F02: see [central-mock.md](central-mock.md).
 
 Use Problem Details for API errors; 409 for idempotency conflicts. Use BigDecimal for monetary values, Instant for audit timestamps, LocalDate for deduction dates.
 
