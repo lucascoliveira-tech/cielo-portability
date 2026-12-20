@@ -12,8 +12,8 @@ Primary implementation: Claude Code. Fallback: Codex when Claude usage limit is 
 - At planning time, no source code had been generated or executed and no build or test results existed (see the session log below for later work).
 
 ## Handoff
-Current task: F09 follow-up — re-review findings R1–R2 (frontend). Status: fixed and verified locally, awaiting targeted independent verification (not committed). Baseline: `f065786`; the F09 working-tree changes (H1–L2) are preserved and still uncommitted.
-Next action: targeted independent verification of R1–R2; then the owner commits F09.
+Current status: implementation and independent technical review complete. Codex returned READY after targeted verification of R1–R2. The corrective changes were committed as `b9d2434`; see [AI-assisted development history](ai-development-history.md) for the cross-tool chronology and review outcome.
+Next action: human manual acceptance and release decision. No manual acceptance or publication is asserted.
 
 For each implementation session append a short entry:
 - Date, tool and actual prompt (or link to a committed prompt).
@@ -310,3 +310,11 @@ Commands executed and results:
 
 Remaining limitations: unchanged from F09 (see README "Known limitations"). Nothing was committed or pushed.
 Human review: pending (targeted independent verification).
+
+
+### 2026-12-20 — Final independent verification (OpenAI Codex; report relayed by the owner)
+- The final review prompt requested targeted verification of R1/R2, their regression tests and confirmation that the earlier ten corrections remained intact. It prohibited modification or broadening of scope.
+- Verdict: READY. R1 and R2 RESOLVED; earlier ten corrections remain intact; architecture compliance PASS; zero reported delivery blockers.
+- Independent results: `npm test` 38/38 passed; `npm run lint` and `npm run build` passed; `git diff --check f065786` passed. Backend and Central code and tests were unchanged from the independently validated F09 snapshot (74/74 and 36/36 respectively). Java suites and Docker smoke tests were not rerun in this targeted frontend verification.
+- No files were changed by the reviewer. The owner subsequently committed the corrective work as `b9d2434`. The final technical-review verdict does not replace human manual acceptance.
+- ChatGPT consolidated the planning, implementation and review chronology in [AI-assisted development history](ai-development-history.md), linked from the README. This documentation-only update did not rerun application tests.
