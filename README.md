@@ -273,4 +273,8 @@ Decisions happen `CENTRAL_DECISION_DELAY` after acceptance (default 10 s). Confi
 No other runtime libraries are used. The HTTP client is the JDK `HttpClient`, HMAC uses the JDK `Mac`, JSON is handled by Jackson via Boot, and the browser uses native `fetch` and Web Crypto.
 
 ## AI-assisted development
-The project was implemented incrementally (F01–F08) with Claude Code under the rules in [AGENTS.md](AGENTS.md). Each backlog item was reviewed and committed by the human owner. [docs/ai-harness.md](docs/ai-harness.md) records the actual prompts, decisions, commands, results (including failures) and limitations for each step.
+The project used ChatGPT for planning, specifications and prompt coordination, Claude Code for incremental implementation and corrective maintenance, and OpenAI Codex for independent code review and verification. Lucas Oliveira retained technical approval and release control. The final independent verdict was READY after all 12 findings were resolved.
+
+- [AI-assisted development history](docs/ai-development-history.md): roles, chronology, findings and final validation evidence.
+- [AI harness and handoff](docs/ai-harness.md): actual prompts, decisions, commands, results (including failures) and limitations.
+- [Agent instructions](AGENTS.md): shared engineering constraints and quality gates.
