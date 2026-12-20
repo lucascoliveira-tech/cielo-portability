@@ -9,10 +9,15 @@ type StoredKey = { fingerprint: string; key: string }
 
 const STORAGE_ITEM = 'portability.submissionKey'
 
-// Used when sessionStorage is unavailable (for example, blocked by the browser); then the key lasts until reload.
-let memoryFallback: StoredKey | null = null
+// The in-memory copy is authoritative whenever the last storage write failed (storage blocked or full): a read
+// could then return an older entry, or nothing, although the current submission already has a key.
+let memoryCopy: StoredKey | null = null
+let memoryIsAuthoritative = false
 
 function read(): StoredKey | null {
+  if (memoryIsAuthoritative) {
+    return memoryCopy
+  }
   try {
     const raw = sessionStorage.getItem(STORAGE_ITEM)
     const parsed: unknown = raw ? JSON.parse(raw) : null
@@ -21,17 +26,19 @@ function read(): StoredKey | null {
     }
     return null
   } catch {
-    return memoryFallback
+    return memoryCopy
   }
 }
 
 function write(entry: StoredKey | null) {
-  memoryFallback = entry
+  memoryCopy = entry
   try {
     if (entry) sessionStorage.setItem(STORAGE_ITEM, JSON.stringify(entry))
     else sessionStorage.removeItem(STORAGE_ITEM)
+    memoryIsAuthoritative = false
   } catch {
-    // Storage unavailable: the in-memory copy above is used.
+    // Storage unavailable: the key then lasts until the page is reloaded.
+    memoryIsAuthoritative = true
   }
 }
 
@@ -67,7 +74,13 @@ export async function keyFor(
   return key
 }
 
-/** Forgets the key once the submission is settled (accepted, or reported as a conflicting key). */
-export function clearSubmissionKey() {
-  write(null)
+/**
+ * Forgets the key of a settled submission (accepted, or reported as a conflicting key), but only while it is still
+ * the stored one: a late response for an earlier submission must not remove the key of a newer, unsettled one. The
+ * check uses the same read as keyFor, so it also applies to the in-memory fallback.
+ */
+export function clearSubmissionKey(settledKey: string) {
+  if (read()?.key === settledKey) {
+    write(null)
+  }
 }

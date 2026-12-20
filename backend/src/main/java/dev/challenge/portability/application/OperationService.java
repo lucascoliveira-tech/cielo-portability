@@ -63,12 +63,19 @@ public class OperationService {
         if (existing.isPresent()) {
             return replay(existing.get(), requestHash);
         }
-        List<ScheduledInstallment> selected = eligibleInstallments(command);
+        List<ScheduledInstallment> selected;
+        try {
+            selected = eligibleInstallments(command);
+        } catch (InstallmentInActiveOperationException | InstallmentNotEligibleException refused) {
+            return replayIfRegisteredMeanwhile(idempotencyKey, requestHash, refused);
+        }
         UUID claimToken = processor.newClaimToken();
         PortabilityOperation operation;
         try {
             operation = transaction.execute(status -> register(idempotencyKey, requestHash, command, selected,
                     claimToken));
+        } catch (InstallmentInActiveOperationException refused) {
+            return replayIfRegisteredMeanwhile(idempotencyKey, requestHash, refused);
         } catch (DataIntegrityViolationException violation) {
             if (Constraints.violated(violation, Constraints.IDEMPOTENCY_KEY)) {
                 // A concurrent request with the same key committed first.
@@ -76,8 +83,8 @@ public class OperationService {
                         requestHash);
             }
             if (Constraints.violated(violation, Constraints.ACTIVE_INSTALLMENT)) {
-                throw new InstallmentInActiveOperationException(
-                        installments.findActiveInstallmentIds(command.installmentIds()));
+                return replayIfRegisteredMeanwhile(idempotencyKey, requestHash, new InstallmentInActiveOperationException(
+                        installments.findActiveInstallmentIds(command.installmentIds())));
             }
             throw violation;
         }
@@ -89,6 +96,20 @@ public class OperationService {
             throw new IdempotencyConflictException();
         }
         return view(operation);
+    }
+
+    /**
+     * A request with the same key may have committed after this request's first lookup, and its reservation (or the
+     * Central's view of it) is then the reason for the refusal. The key decides first: the same logical request gets
+     * that operation, a different one an idempotency conflict. Without such an operation the refusal stands.
+     */
+    private OperationView replayIfRegisteredMeanwhile(String idempotencyKey, String requestHash,
+            RuntimeException refusal) {
+        Optional<PortabilityOperation> registered = operations.findByIdempotencyKey(idempotencyKey);
+        if (registered.isEmpty()) {
+            throw refusal;
+        }
+        return replay(registered.get(), requestHash);
     }
 
     /**

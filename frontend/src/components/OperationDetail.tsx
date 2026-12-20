@@ -11,8 +11,11 @@ export const DETAIL_POLL_MS = 3000
 type Props = {
   operationId: string
   onClose: () => void
-  /** Called when a loaded operation changes status (for example, to refresh the schedule after a terminal state). */
-  onStatusChange: (operation: Operation) => void
+  /**
+   * Called after every successful load; `statusChanged` is true when the status differs from the previous load
+   * (for example, to refresh the schedule after a terminal state).
+   */
+  onLoaded: (operation: Operation, statusChanged: boolean) => void
 }
 
 // REQUESTED and PENDING share the "Pendente" label, so a transition between them is shown as a single status.
@@ -21,31 +24,34 @@ const transition = (previous: OperationStatus | null, current: OperationStatus) 
     ? `${statusLabel(previous)} → ${statusLabel(current)}`
     : statusLabel(current)
 
-export function OperationDetail({ operationId, onClose, onStatusChange }: Props) {
+export function OperationDetail({ operationId, onClose, onLoaded }: Props) {
   const [operation, setOperation] = useState<Operation | null>(null)
   const [events, setEvents] = useState<OperationEvent[]>([])
   const [error, setError] = useState<Feedback | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const lastStatus = useRef<OperationStatus | null>(null)
   const latestRequest = useRef(0)
-  const statusListener = useRef(onStatusChange)
+  const loadedListener = useRef(onLoaded)
 
   useEffect(() => {
-    statusListener.current = onStatusChange
-  }, [onStatusChange])
+    loadedListener.current = onLoaded
+  }, [onLoaded])
 
   const load = useCallback(async () => {
     const request = ++latestRequest.current
     try {
-      const [detail, history] = await Promise.all([api.operation(operationId), api.events(operationId)])
+      // History is read after the detail: a transition and its event commit together, so a history read that starts
+      // after a terminal status was observed always contains the final event. Reading both in parallel could show a
+      // terminal status with an incomplete history, and polling would then stop.
+      const detail = await api.operation(operationId)
+      const history = await api.events(operationId)
       if (request !== latestRequest.current) return
       setOperation(detail)
       setEvents([...history].sort((a, b) => a.sequence - b.sequence))
       setError(null)
-      if (lastStatus.current !== null && lastStatus.current !== detail.status) {
-        statusListener.current(detail)
-      }
+      const statusChanged = lastStatus.current !== null && lastStatus.current !== detail.status
       lastStatus.current = detail.status
+      loadedListener.current(detail, statusChanged)
     } catch (caught) {
       if (request === latestRequest.current) setError(describeError(caught))
     }

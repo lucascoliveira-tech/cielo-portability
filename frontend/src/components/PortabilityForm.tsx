@@ -5,6 +5,9 @@ import { formatMoney, sumMoney } from '../format'
 import { clearSubmissionKey, keyFor } from '../submissionKey'
 import { ErrorAlert } from './ErrorAlert'
 
+/** Same limit as the API and the Central (installmentIds: 1 to 50). */
+export const MAX_INSTALLMENTS = 50
+
 type Props = {
   beneficiaryId: string
   selected: Installment[]
@@ -26,10 +29,11 @@ export function PortabilityForm({ beneficiaryId, selected, onSubmitted }: Props)
   const inFlight = useRef(false)
 
   const total = sumMoney(selected.map((installment) => installment.amount))
+  const tooMany = selected.length > MAX_INSTALLMENTS
 
   const submit = async () => {
     // The ref blocks a second click before React re-renders the disabled button.
-    if (inFlight.current || selected.length === 0) return
+    if (inFlight.current || selected.length === 0 || tooMany) return
     inFlight.current = true
     setSubmitting(true)
     setError(null)
@@ -39,17 +43,18 @@ export function PortabilityForm({ beneficiaryId, selected, onSubmitted }: Props)
       assigneeCreditor: creditor.trim(),
       destinationAccount: { bank: bank.trim(), branch: branch.trim(), account: account.trim() },
     }
+    let key: string | null = null
     try {
-      const key = await keyFor(request)
+      key = await keyFor(request)
       const operation = await api.submitOperation(key, request)
-      clearSubmissionKey()
+      clearSubmissionKey(key)
       onSubmitted(operation)
     } catch (caught) {
       const feedback = describeError(caught)
       // Technical failures keep the key so "Tentar novamente" repeats the same submission. A changed payload gets a
-      // new key anyway; a key the API reports as conflicting is dropped.
-      if (feedback.code === 'IDEMPOTENCY_KEY_CONFLICT') {
-        clearSubmissionKey()
+      // new key anyway; a key the API reports as conflicting is dropped (only if it is still this submission's key).
+      if (feedback.code === 'IDEMPOTENCY_KEY_CONFLICT' && key !== null) {
+        clearSubmissionKey(key)
       }
       setError(feedback)
     } finally {
@@ -70,6 +75,7 @@ export function PortabilityForm({ beneficiaryId, selected, onSubmitted }: Props)
         {selected.length === 0
           ? 'Selecione ao menos uma parcela elegível na agenda.'
           : `${selected.length} parcela(s) selecionada(s) — total ${formatMoney(total)}`}
+        {tooMany && ` Selecione no máximo ${MAX_INSTALLMENTS} parcelas por solicitação.`}
       </p>
       <form className="form-grid" onSubmit={onSubmit}>
         <label className="field field--wide">
@@ -144,7 +150,7 @@ export function PortabilityForm({ beneficiaryId, selected, onSubmitted }: Props)
           </div>
         </fieldset>
         <div className="actions">
-          <button type="submit" className="button" disabled={submitting || selected.length === 0}>
+          <button type="submit" className="button" disabled={submitting || selected.length === 0 || tooMany}>
             {submitting ? 'Enviando…' : 'Solicitar portabilidade'}
           </button>
         </div>

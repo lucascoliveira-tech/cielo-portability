@@ -24,7 +24,7 @@ Requirements are summarized in [docs/specifications.md](docs/specifications.md).
 | RNF03 | Prompt `202`, asynchronous decision, polling with backoff and Retry-After | Capped exponential backoff; Retry-After bounded to [1 s, 1 min] | OperationProcessingTest |
 | RNF04 | Distinct failure kinds, recoverable state, survives restart | Four failure kinds; failures never reject; claims expire and resume | HttpCentralGatewayTest, OperationProcessingTest (crash recovery); smoke test (Central stopped) |
 | RNF05 | Auditable transitions; append-only history | Event in the same transaction as each transition; triggers | OperationQueryApiTest |
-| RNF06 | Tests for idempotency, failures, transitions, account effects, integrity, concurrency | 66 backend, 28 Central, 28 frontend tests | [Tests](#tests-and-builds) |
+| RNF06 | Tests for idempotency, failures, transitions, account effects, integrity, concurrency | 74 backend, 36 Central, 38 frontend tests | [Tests](#tests-and-builds) |
 | RNF07 | README: run, decisions, libraries, simulation, trade-offs, improvements | This file | — |
 | RNF08 | Specs, architecture, agent rules, prompts and outcomes | `docs/`, `AGENTS.md`, [AI harness](docs/ai-harness.md) | — |
 
@@ -102,23 +102,26 @@ docker compose --env-file .env.example config --quiet
 ```
 If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before running `./mvnw`.
 
-- **Central mock (28)**, over real HTTP against PostgreSQL:
+- **Central mock (36)**, over real HTTP against PostgreSQL:
   - the HMAC contract, with every response signature verified;
   - authorization and schedule access;
-  - idempotent replay and conflict, and concurrent same-key submissions;
-  - concurrent reservation of one installment and eligibility rejections;
+  - idempotent replay and conflict, concurrent same-key submissions, and an unambiguous request hash;
+  - concurrent reservation of one installment and eligibility rejections, including the UTC date boundary;
+  - the 50-installment limit and a rejection reason bounded to its column;
   - confirm/reject effects on accounts, a single decision per operation, and the timeout scenario.
-- **Backend (66)**, against PostgreSQL (Testcontainers) and a signed local HTTP stub of the Central:
-  - **Registration:** REQUESTED committed before the Central call, a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests, eligibility and authorization, and uncertain failures kept REQUESTED.
+- **Backend (74)**, against PostgreSQL (Testcontainers) and a signed local HTTP stub of the Central:
+  - **Registration:** REQUESTED committed before the Central call, a stable key, identical retry, conflicting payload, concurrent same-key and same-installment requests (including a forced interleaving where the same key commits first), eligibility and authorization, and uncertain failures kept REQUESTED.
   - **Durable processing:** timeout recovery with the same key and payload, capped backoff, bounded Retry-After, confirm/reject with reservation release, status-check failures that never reject, concurrent schedulers, the race with the initial submission, crash recovery after claim expiry, a stale worker's outcome discarded, and terminal states never reprocessed.
-  - **Central adapter:** signed requests, response verification before reading, timeout, connection refused, 5xx, and malformed or incomplete responses.
-  - **Audit:** chronological events, no sensitive data, and UPDATE/DELETE/TRUNCATE blocked in the database.
+  - **Central adapter:** signed requests, response verification before reading, timeout, connection refused, 5xx, malformed or incomplete responses, and protocols that are not canonical UUIDs (kept REQUESTED and resubmitted).
+  - **Audit:** chronological events, no sensitive data (the Central's free-text reason is not copied), and UPDATE/DELETE/TRUNCATE blocked in the database.
+  - **Time:** the application clock is UTC and eligibility at the day boundary follows the UTC date.
   - **Other:** read endpoints, Problem Details codes, opt-in, and schedule access control.
-- **Frontend (28)**, with Vitest and Testing Library on jsdom, and `fetch` stubbed:
-  - the Idempotency-Key kept across retries and across a remount (page reload), with no account data in sessionStorage;
-  - a new key for a changed payload and after success, and a single request for repeated submits;
+- **Frontend (38)**, with Vitest and Testing Library on jsdom, and `fetch` stubbed:
+  - the Idempotency-Key kept across retries and across a remount (page reload), with no account data in sessionStorage, and in memory when storage writes fail;
+  - a new key for a changed payload and after success, a single request for repeated submits, and the 50-installment limit;
   - business versus technical feedback;
-  - detail polling that stops at a terminal state, and chronological events;
+  - detail polling that stops at a terminal state only after the final event is shown, and chronological events;
+  - late responses for a previous beneficiary ignored (including a late success that must not remove a newer submission's key), the submission banner cleared at a terminal state, and distinct banner text for a failed submission versus a failed status check;
   - schedule eligibility and selection, the unauthorized message, and the formatting helpers.
 
 ## API
@@ -126,7 +129,7 @@ If the default `java` is not version 25, set `JAVA_HOME` to a JDK 25 before runn
 |---|---|
 | `POST /api/v1/authorizations` `{beneficiaryId, agreementId}` | `201` with `{id, beneficiaryId, agreementId, externalAuthorizationId, createdAt}`. A repeat returns `200` with the stored record and does not call the Central. `404 AGREEMENT_NOT_FOUND` |
 | `GET /api/v1/beneficiaries/{id}/schedule` | `200 [{installmentId, agreementId, amount, deductionDate, status, eligible, creditor, receivingAccount{bank, branch, account}}]`, limited to locally authorized agreements. `403 BENEFICIARY_NOT_AUTHORIZED` without opt-in (the Central is not called) |
-| `POST /api/v1/operations` + `Idempotency-Key` `{beneficiaryId, installmentIds[], assigneeCreditor, destinationAccount{bank, branch, account}}` | `202` with the operation detail. `status` is `PENDING` when the Central accepted it, or `REQUESTED` with `lastIntegrationFailure` when the outcome is unknown. An identical retry returns the same operation without calling the Central. `409 IDEMPOTENCY_KEY_CONFLICT`, `409 INSTALLMENT_IN_ACTIVE_OPERATION` (`installmentIds`), `422 INSTALLMENT_NOT_ELIGIBLE` (`reasons`), `403` |
+| `POST /api/v1/operations` + `Idempotency-Key` `{beneficiaryId, installmentIds[1–50], assigneeCreditor, destinationAccount{bank, branch, account}}` | `202` with the operation detail. `status` is `PENDING` when the Central accepted it, or `REQUESTED` with `lastIntegrationFailure` when the outcome is unknown. An identical retry returns the same operation without calling the Central, also when it races with the request that created it (the key is checked again before a reservation or eligibility refusal). `409 IDEMPOTENCY_KEY_CONFLICT`, `409 INSTALLMENT_IN_ACTIVE_OPERATION` (`installmentIds`), `422 INSTALLMENT_NOT_ELIGIBLE` (`reasons`), `403` |
 | `GET /api/v1/operations[?beneficiaryId=]` | `200`: the 100 most recent operations, newest first: `{id, beneficiaryId, status, protocol, assigneeCreditor, installmentIds, totalAmount, rejectionReason, lastIntegrationFailure, createdAt, updatedAt, completedAt}`. No account data |
 | `GET /api/v1/operations/{id}` | `200`: status, protocol, destination account, installment snapshots (with original creditor and account), `rejectionReason`, `lastIntegrationFailure`, `consecutiveFailures`, `submissionAttempts`, `nextAttemptAt`, timestamps. `404 OPERATION_NOT_FOUND` |
 | `GET /api/v1/operations/{id}/events` | `200`: audit events in write order: `{sequence, type, previousStatus, currentStatus, details, occurredAt}`. `404 OPERATION_NOT_FOUND` |
@@ -160,10 +163,10 @@ A Spring `@Scheduled` task (every second) drives active operations. Its state li
   - The Central call runs without a transaction.
   - The outcome commits only if the claim is still held, guarded by `version`.
   - After a crash or restart, the claim expires (30 s) and another run resumes the work. The claim duration must exceed the connect and read timeouts; this is checked at startup.
-- **`REQUESTED`:** resubmits the stored payload with the same Central key. A `202` moves it to `PENDING`.
+- **`REQUESTED`:** resubmits the stored payload with the same Central key. A `202` with a canonical UUID protocol moves it to `PENDING`; any other protocol could never be polled, so it is an `UNEXPECTED_RESPONSE` failure and the operation stays `REQUESTED`.
 - **`PENDING`:** polls `GET /operacoes-portabilidade/{protocol}`.
   - The next check uses `Retry-After`, bounded to [1 s, 1 min], or 2 s by default.
-  - `CONFIRMADA`/`REJEITADA` commits in one transaction: `CONFIRMED`/`REJECTED` (with the reason), the reservation release and the event.
+  - `CONFIRMADA`/`REJEITADA` commits in one transaction: `CONFIRMED`/`REJECTED` (the reason, bounded to 1000 characters, is stored on the operation), the reservation release and the event.
   - A status response must name the requested protocol.
 - **Failures** (timeout, unavailable, invalid signature, unexpected response, unknown status, or a reused protocol):
   - The status is unchanged and `INTEGRATION_FAILURE` is appended.
@@ -181,7 +184,7 @@ Both sides verify in constant time (`MessageDigest.isEqual`) before reading anyt
 ### Audit history
 - **Events:** `REQUESTED`, `SUBMITTED`, `INTEGRATION_FAILURE`, `CONFIRMED` and `REJECTED`, each written in the same transaction as its state change. A database identity column (`sequence_number`) orders them. It is global, so one operation's sequence can have gaps.
 - **Append-only in the database:** triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `operation_events` for every role. A role able to drop triggers could still bypass this (see [Known limitations](#known-limitations)).
-- **Safe details:** messages are purpose-built and never include accounts, payloads, secrets or signatures. They hold installment IDs, the protocol, the failure kind and a safe message, or the Central's reason. A sanitizer also removes control characters, masks hexadecimal runs of 32+ characters and caps the length at 500.
+- **Safe details:** messages are purpose-built and never include accounts, payloads, secrets or signatures. They hold installment IDs, the protocol, and the failure kind with a safe message. The Central's rejection reason is untrusted free text, so it is stored on the operation (shown in the detail) and never copied into the append-only events. A sanitizer also removes control characters, masks hexadecimal runs of 32+ characters and caps the length at 500.
 
 ### Dashboard
 One Portuguese page with four sections:
@@ -192,9 +195,10 @@ One Portuguese page with four sections:
 
 - **Idempotency:** a key (`crypto.randomUUID()`) belongs to one logical submission, identified by a SHA-256 fingerprint of the normalized payload.
   - The key and the fingerprint are kept in `sessionStorage`, never the account data. A retry ("Tentar novamente", another click, or a resubmission after a page reload in the same tab) reuses the key.
-  - The key changes when the payload changes, and it is cleared after `202` or on `IDEMPOTENCY_KEY_CONFLICT`.
-  - An in-flight guard and a disabled button prevent double submission.
-- **Status:** `REQUESTED` and `PENDING` both display as "Pendente". The detail polls every 3 s and the list every 5 s while something is pending, without overlapping requests. Polling stops at `CONFIRMED`/`REJECTED`, and a terminal transition refreshes the list and schedule.
+  - The key changes when the payload changes, and it is cleared after `202` or on `IDEMPOTENCY_KEY_CONFLICT`, only while it is still the stored key, so a late response for an earlier submission cannot remove a newer submission's key.
+  - If storage writes fail (blocked or full), the in-memory copy is used until the page is reloaded.
+  - An in-flight guard and a disabled button prevent double submission. At most 50 installments can be submitted, like the API.
+- **Status:** `REQUESTED` and `PENDING` both display as "Pendente". The detail polls every 3 s and the list every 5 s while something is pending, without overlapping requests. The history is read after the detail, so a terminal status is never shown with an incomplete history before polling stops. A terminal transition refreshes the list and schedule, and the submission banner disappears. While pending, the banner says whether the submission will be resent (`REQUESTED` with a failure) or only the status check will be repeated (`PENDING` with a failure). Late responses for a previously selected beneficiary are ignored.
 - **Feedback:**
   - Business refusals appear as a red "Solicitação recusada" alert, with no retry.
   - Technical failures (`CENTRAL_*`, 5xx, no response) appear as a dashed amber "Falha técnica — é seguro tentar novamente" alert, with a retry.
@@ -231,6 +235,8 @@ Decisions happen `CENTRAL_DECISION_DELAY` after acceptance (default 10 s). Confi
 - The list returns the newest 100 operations without pagination. Polling intervals in the UI are fixed.
 - Failures are retried indefinitely, with no dead-letter queue, metrics or alerting.
 - Audit append-only enforcement relies on triggers; production would separate the migration owner from a restricted application role.
+- The Central's rejection reason is free text stored (bounded) on the operation and shown in its detail, so it is not redacted; it is not copied into audit events.
+- Changing the Central's idempotency hash format (F09) means replays of operations registered by an older Central version would be conflicts; the mock should start from a fresh database (`docker compose down -v`) after upgrading.
 - Event details, ineligibility reasons and the Central's rejection reason are shown as returned by the API (English for API-generated text) under Portuguese summaries.
 - The browser keeps the idempotency key per tab (`sessionStorage`); another tab or a new browser session starts a new logical submission. The backend still prevents two active operations for the same installment. After a reload, installments already held by the stored operation are shown as not eligible, and the operation appears in the list.
 - The stored fingerprint is an unsalted SHA-256 of the payload. It contains no account data, but low-entropy fields could in principle be guessed by someone with access to that browser tab's storage.

@@ -219,6 +219,46 @@ class OperationApiTest extends IntegrationTest {
         assertThat(status("not-a-uuid").status()).isEqualTo(400);
     }
 
+    /** F09/M3: the same installment-count limit as the portability API. */
+    @Test
+    void rejectsMoreThanFiftyInstallments() {
+        authorize("BEN-001", "CONV-001");
+        List<String> installments = new ArrayList<>();
+        for (int i = 0; i < 51; i++) {
+            installments.add("PAR-X" + i);
+        }
+
+        assertThat(post(OPERATIONS, "key-many", portability("BEN-001", installments)).status()).isEqualTo(400);
+        assertThat(countOperations()).isZero();
+    }
+
+    /** F09/M3: 50 maximal invalid IDs used to produce a reason longer than the varchar(1000) column (HTTP 500). */
+    @Test
+    void rejectionReasonForManyInvalidInstallmentsFitsItsColumn() {
+        authorize("BEN-001", "CONV-001");
+        List<String> installments = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            installments.add("PAR-MISSING-%08d".formatted(i));
+        }
+
+        String reason = rejectionReason("key-50", portability("BEN-001", installments));
+
+        assertThat(reason).hasSizeLessThanOrEqualTo(1000).startsWith("Parcela PAR-MISSING-00000000 inexistente.")
+                .endsWith("...");
+    }
+
+    /** F09/M4: ["A,B"] and ["A","B"] used to share one canonical form, so a different request replayed silently. */
+    @Test
+    void sameKeyWithInstallmentsThatOnlyLookAlikeWhenJoinedIsAConflict() {
+        authorize("BEN-001", "CONV-001");
+        assertThat(post(OPERATIONS, "key-join", portability("BEN-001", List.of("PAR-0102,PAR-0103"))).status())
+                .isEqualTo(202);
+
+        assertThat(post(OPERATIONS, "key-join", portability("BEN-001", List.of("PAR-0102", "PAR-0103"))).status())
+                .isEqualTo(409);
+        assertThat(countOperations()).isEqualTo(1);
+    }
+
     private CentralResponse status(String protocol) {
         return get(OPERATIONS + "/" + protocol);
     }

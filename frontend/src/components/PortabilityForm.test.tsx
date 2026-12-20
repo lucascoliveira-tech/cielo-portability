@@ -123,4 +123,15 @@ describe('PortabilityForm', () => {
     expect(alert.textContent).toContain('PAR-0102: installment is not open')
     expect(screen.queryByRole('button', { name: 'Tentar novamente' })).toBeNull()
   })
+
+  it('M3: does not submit more installments than the API accepts (50)', () => {
+    const calls = mockFetch(() => json(202, operation()))
+    const many = Array.from({ length: 51 }, (_, index) => installment(`PAR-${String(index).padStart(4, '0')}`))
+    render(<PortabilityForm beneficiaryId="BEN-001" selected={many} onSubmitted={vi.fn()} />)
+
+    expect(screen.getByText(/no máximo 50 parcelas/)).toBeTruthy()
+    expect((screen.getByRole('button', { name: 'Solicitar portabilidade' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.submit(screen.getByRole('button', { name: 'Solicitar portabilidade' }).closest('form')!)
+    expect(calls).toHaveLength(0)
+  })
 })

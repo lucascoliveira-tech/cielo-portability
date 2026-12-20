@@ -39,8 +39,13 @@ import tools.jackson.databind.json.JsonMapper;
 @Component
 class HttpCentralGateway implements CentralGateway {
 
-    /** Protocols become part of a signed path, so they must need no URL encoding. */
-    private static final Pattern PROTOCOL = Pattern.compile("[A-Za-z0-9-]{1,100}");
+    /**
+     * The Central issues protocols as canonical lowercase UUIDs, and its status endpoint accepts only UUIDs. Anything
+     * else could never be polled, so it is rejected before the operation leaves REQUESTED (and is resubmitted with the
+     * same key). It also becomes part of a signed path, so it must need no URL encoding.
+     */
+    private static final Pattern PROTOCOL =
+            Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
 
     private final HttpClient http;
     private final String baseUrl;

@@ -161,9 +161,11 @@ public class OperationProcessor {
                 case REJECTED -> {
                     if (current.reject(status.rejectionReason(), now)) {
                         installments.releaseReservations(current.getId());
+                        // The Central's reason is untrusted free text and may contain personal or account data:
+                        // it is kept (bounded) on the operation for display, never copied into the permanent audit.
                         events.save(new OperationEvent(current.getId(), OperationEventType.REJECTED,
                                 OperationStatus.PENDING, OperationStatus.REJECTED,
-                                "Rejected by the Central: " + current.getRejectionReason(), now));
+                                "Rejected by the Central. The reason is kept on the operation.", now));
                     }
                 }
             }

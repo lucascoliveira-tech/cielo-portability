@@ -53,7 +53,7 @@ class OperationApiTest extends IntegrationTest {
                 item("PAR-3", "CONV-001", TODAY.minusMonths(1), "DESCONTADA"),
                 item("PAR-4", "CONV-001", TODAY.plusMonths(3), "EM_PORTABILIDADE"),
                 item("PAR-5", "CONV-002", TODAY.plusMonths(1), "ABERTA")) + "]"));
-        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"proto-1\"}"));
+        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}"));
     }
 
     @Test
@@ -71,7 +71,7 @@ class OperationApiTest extends IntegrationTest {
 
         assertThat(result).hasStatus(HttpStatus.ACCEPTED).bodyJson()
                 .extractingPath("$.status").isEqualTo("PENDING");
-        assertThat(result).bodyJson().extractingPath("$.protocol").isEqualTo("proto-1");
+        assertThat(result).bodyJson().extractingPath("$.protocol").isEqualTo("11111111-1111-4111-8111-111111111111");
         assertThat(result).bodyJson().extractingPath("$.lastIntegrationFailure").isNull();
         assertThat(result).bodyJson().extractingPath("$.installments[*].installmentId").asArray()
                 .containsExactly("PAR-1", "PAR-2");
@@ -123,7 +123,7 @@ class OperationApiTest extends IntegrationTest {
     @Test
     void concurrentSubmissionsWithTheSameKeyCreateOneOperationAndOneCentralSubmission() throws Exception {
         CENTRAL.reply("POST", OPERATIONS,
-                Reply.json(202, "{\"protocolo\":\"proto-1\"}").delayedBy(Duration.ofMillis(100)));
+                Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}").delayedBy(Duration.ofMillis(100)));
 
         List<Future<OperationView>> results = concurrently(8, attempt -> service.submit("key-same", command("PAR-1")));
 
@@ -223,9 +223,9 @@ class OperationApiTest extends IntegrationTest {
 
     @Test
     void uncertainSubmissionFailuresKeepTheOperationRequestedAndReserved() {
-        assertFailureKeepsRequested(Reply.json(202, "{\"protocolo\":\"proto-1\"}").delayedBy(Duration.ofSeconds(2)),
+        assertFailureKeepsRequested(Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}").delayedBy(Duration.ofSeconds(2)),
                 "CENTRAL_TIMEOUT");
-        assertFailureKeepsRequested(Reply.json(202, "{\"protocolo\":\"proto-1\"}").signedAs("00".repeat(32)),
+        assertFailureKeepsRequested(Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}").signedAs("00".repeat(32)),
                 "CENTRAL_INVALID_SIGNATURE");
         assertFailureKeepsRequested(Reply.json(503, "{}"), "CENTRAL_UNAVAILABLE");
         assertFailureKeepsRequested(Reply.json(500, "{}"), "CENTRAL_UNEXPECTED_RESPONSE");
@@ -235,7 +235,7 @@ class OperationApiTest extends IntegrationTest {
     void retryAfterAnUncertainFailureReturnsTheStoredOperationWithoutResubmitting() {
         CENTRAL.reply("POST", OPERATIONS, Reply.json(503, "{}"));
         String first = id(submit("key-1", request(List.of("PAR-1"))));
-        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"proto-1\"}"));
+        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}"));
 
         MvcTestResult retry = submit("key-1", request(List.of("PAR-1")));
 

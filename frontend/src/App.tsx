@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
-import { api, type Installment, type Operation } from './api'
+import { api, isTerminal, type Installment, type Operation } from './api'
 import { AuthorizationForm } from './components/AuthorizationForm'
 import { ErrorAlert } from './components/ErrorAlert'
 import { OperationDetail } from './components/OperationDetail'
@@ -7,6 +7,22 @@ import { OperationsPanel } from './components/OperationsPanel'
 import { PortabilityForm } from './components/PortabilityForm'
 import { ScheduleTable } from './components/ScheduleTable'
 import { describeError, integrationFailureLabel, type Feedback } from './errors'
+
+/**
+ * Banner text for the submitted operation. A failure on a REQUESTED operation concerns the submission itself (it will
+ * be resubmitted); on a PENDING one the Central already accepted it, and only the status check failed (it will be
+ * consulted again).
+ */
+function submissionMessage(operation: Operation) {
+  const failure = operation.lastIntegrationFailure
+  if (operation.status === 'REQUESTED' && failure) {
+    return `O envio à Central ainda não foi confirmado (${integrationFailureLabel(failure)}). A operação está pendente e será reenviada automaticamente; não é necessário solicitar de novo.`
+  }
+  if (failure) {
+    return `A Central recebeu a solicitação, mas a última consulta da situação falhou (${integrationFailureLabel(failure)}). A operação segue pendente e a consulta da situação será repetida automaticamente; não é necessário solicitar de novo.`
+  }
+  return 'A Central recebeu a solicitação e a operação aguarda a decisão.'
+}
 
 export default function App() {
   const [beneficiaryId, setBeneficiaryId] = useState<string | null>(null)
@@ -18,6 +34,9 @@ export default function App() {
   const [operationsReload, setOperationsReload] = useState(0)
   const [operationId, setOperationId] = useState<string | null>(null)
   const latestSchedule = useRef(0)
+  // The beneficiary currently shown. Asynchronous results for any other beneficiary (a late schedule or a late
+  // submission response after the user switched) are obsolete and ignored.
+  const currentBeneficiary = useRef<string | null>(null)
 
   const loadSchedule = useCallback(async (id: string) => {
     const request = ++latestSchedule.current
@@ -25,14 +44,14 @@ export default function App() {
     setScheduleError(null)
     try {
       const installments = await api.schedule(id)
-      if (request !== latestSchedule.current) return
+      if (request !== latestSchedule.current || id !== currentBeneficiary.current) return
       setSchedule(installments)
       // Keeps only selections that are still eligible after a refresh.
       const eligible = new Set(installments.filter((item) => item.eligible).map((item) => item.installmentId))
       setSelectedIds((current) => new Set([...current].filter((selected) => eligible.has(selected))))
     } catch (caught) {
       // The last loaded schedule (and the form state built on it) is kept when a refresh fails.
-      if (request === latestSchedule.current) setScheduleError(describeError(caught))
+      if (request === latestSchedule.current && id === currentBeneficiary.current) setScheduleError(describeError(caught))
     } finally {
       if (request === latestSchedule.current) setScheduleLoading(false)
     }
@@ -46,6 +65,7 @@ export default function App() {
         setSubmitted(null)
         setOperationId(null)
       }
+      currentBeneficiary.current = id
       setBeneficiaryId(id)
       setOperationsReload((value) => value + 1)
       void loadSchedule(id)
@@ -62,6 +82,7 @@ export default function App() {
     })
 
   const onSubmitted = (operation: Operation) => {
+    if (operation.beneficiaryId !== currentBeneficiary.current) return
     setSubmitted(operation)
     setSelectedIds(new Set())
     setOperationId(operation.id)
@@ -69,13 +90,27 @@ export default function App() {
     void loadSchedule(operation.beneficiaryId)
   }
 
-  const onStatusChange = useCallback(
-    (operation: Operation) => {
-      setOperationsReload((value) => value + 1)
-      if (operation.beneficiaryId === beneficiaryId) void loadSchedule(operation.beneficiaryId)
+  const onOperationLoaded = useCallback(
+    (operation: Operation, statusChanged: boolean) => {
+      if (operation.beneficiaryId !== currentBeneficiary.current) return
+      // The submission banner follows its operation and disappears once the outcome is final (the detail shows it).
+      setSubmitted((current) => {
+        if (current?.id !== operation.id) return current
+        return isTerminal(operation.status) ? null : operation
+      })
+      if (statusChanged) {
+        setOperationsReload((value) => value + 1)
+        void loadSchedule(operation.beneficiaryId)
+      }
     },
-    [beneficiaryId, loadSchedule],
+    [loadSchedule],
   )
+
+  // The banner describes the operation open in the detail; it is dropped when that operation is no longer followed.
+  const selectOperation = (id: string | null) => {
+    setOperationId(id)
+    setSubmitted((current) => (current?.id === id ? current : null))
+  }
 
   const selected = schedule?.filter((installment) => selectedIds.has(installment.installmentId)) ?? []
 
@@ -132,10 +167,7 @@ export default function App() {
               role="status"
             >
               <p>
-                <strong>Solicitação registrada.</strong>{' '}
-                {submitted.lastIntegrationFailure
-                  ? `O envio à Central ainda não foi confirmado (${integrationFailureLabel(submitted.lastIntegrationFailure)}). A operação está pendente e será reenviada automaticamente; não é necessário solicitar de novo.`
-                  : 'A Central recebeu a solicitação e a operação aguarda a decisão.'}
+                <strong>Solicitação registrada.</strong> {submissionMessage(submitted)}
               </p>
             </div>
           )}
@@ -147,14 +179,14 @@ export default function App() {
             beneficiaryId={beneficiaryId}
             reloadToken={operationsReload}
             selectedId={operationId}
-            onSelect={setOperationId}
+            onSelect={selectOperation}
           />
           {operationId && (
             <OperationDetail
               key={operationId}
               operationId={operationId}
-              onClose={() => setOperationId(null)}
-              onStatusChange={onStatusChange}
+              onClose={() => selectOperation(null)}
+              onLoaded={onOperationLoaded}
             />
           )}
         </div>

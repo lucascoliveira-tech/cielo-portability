@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PortabilityRequest } from './api'
 import { clearSubmissionKey, keyFor } from './submissionKey'
 
@@ -28,8 +28,14 @@ describe('keyFor', () => {
 
   it('creates a new key after the submission is cleared', async () => {
     const first = await keyFor(request)
-    clearSubmissionKey()
+    clearSubmissionKey(first)
     expect(await keyFor(request)).not.toBe(first)
+  })
+
+  it('R1: clearing a settled submission does not remove the key of another submission', async () => {
+    const other = await keyFor(request)
+    clearSubmissionKey('key-of-a-submission-settled-late')
+    expect(await keyFor(request)).toBe(other)
   })
 
   it('stores only the key and a SHA-256 fingerprint, not the account data', async () => {
@@ -40,5 +46,44 @@ describe('keyFor', () => {
     for (const value of ['12345-6', 'Banco Gama', 'BEN-001', 'PAR-0102']) {
       expect(raw).not.toContain(value)
     }
+  })
+
+  describe('when sessionStorage rejects writes but still reads (L1)', () => {
+    let lastKey = ''
+    const track = async (payload: PortabilityRequest) => (lastKey = await keyFor(payload))
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+      clearSubmissionKey(lastKey)
+    })
+
+    it('keeps reusing the in-memory key for the same submission', async () => {
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('quota exceeded', 'QuotaExceededError')
+      })
+      const first = await track(request)
+      expect(await track(request)).toBe(first)
+      expect(await track({ ...request, assigneeCreditor: 'Outro credor' })).not.toBe(first)
+    })
+
+    it('ignores an older stored entry that the failed write could not replace', async () => {
+      const stale = await track({ ...request, installmentIds: ['PAR-0104'] })
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('quota exceeded', 'QuotaExceededError')
+      })
+      const current = await track(request)
+      expect(current).not.toBe(stale)
+      expect(await track(request)).toBe(current)
+      expect(await track({ ...request, installmentIds: ['PAR-0104'] })).not.toBe(stale)
+    })
+
+    it('R1: clearing another submission keeps the in-memory key', async () => {
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('quota exceeded', 'QuotaExceededError')
+      })
+      const current = await track(request)
+      clearSubmissionKey('key-of-a-submission-settled-late')
+      expect(await track(request)).toBe(current)
+    })
   })
 })

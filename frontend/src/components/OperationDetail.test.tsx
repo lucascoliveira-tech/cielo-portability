@@ -34,8 +34,8 @@ describe('OperationDetail', () => {
       operation({ status: 'REQUESTED', lastIntegrationFailure: 'CENTRAL_TIMEOUT', consecutiveFailures: 2 }),
       operation({ status: 'REJECTED', rejectionReason: 'Parcela bloqueada pelo convenio', completedAt: '2026-12-20T12:01:00Z' }),
     ])
-    const onStatusChange = vi.fn()
-    render(<OperationDetail operationId={ID} onClose={() => {}} onStatusChange={onStatusChange} />)
+    const onLoaded = vi.fn()
+    render(<OperationDetail operationId={ID} onClose={() => {}} onLoaded={onLoaded} />)
 
     await flush()
     expect(detailCalls()).toBe(1)
@@ -47,7 +47,7 @@ describe('OperationDetail', () => {
     expect(screen.getByText('Rejeição de negócio')).toBeTruthy()
     expect(screen.getByText('Motivo: Parcela bloqueada pelo convenio')).toBeTruthy()
     expect(screen.queryByText(/Falha de integração recuperável/)).toBeNull()
-    expect(onStatusChange).toHaveBeenCalledOnce()
+    expect(onLoaded.mock.calls.map(([, statusChanged]) => statusChanged)).toEqual([false, true])
 
     await advance(DETAIL_POLL_MS * 5)
     expect(detailCalls()).toBe(2)
@@ -55,7 +55,7 @@ describe('OperationDetail', () => {
 
   it('does not poll an operation that is already confirmed', async () => {
     const detailCalls = serve([operation({ status: 'CONFIRMED', completedAt: '2026-12-20T12:01:00Z' })])
-    render(<OperationDetail operationId={ID} onClose={() => {}} onStatusChange={() => {}} />)
+    render(<OperationDetail operationId={ID} onClose={() => {}} onLoaded={() => {}} />)
 
     await flush()
     expect(screen.getByText(/Portabilidade confirmada pela Central/)).toBeTruthy()
@@ -65,7 +65,7 @@ describe('OperationDetail', () => {
 
   it('shows the audit events in chronological order', async () => {
     serve([operation({ status: 'CONFIRMED' })])
-    render(<OperationDetail operationId={ID} onClose={() => {}} onStatusChange={() => {}} />)
+    render(<OperationDetail operationId={ID} onClose={() => {}} onLoaded={() => {}} />)
 
     await flush()
     const items = screen.getByRole('list', { name: /Histórico de eventos/ }).querySelectorAll('li')
@@ -73,5 +73,42 @@ describe('OperationDetail', () => {
       'Solicitação registrada',
       'Falha de integração',
     ])
+  })
+
+  it('M2: does not stop polling before the final audit event is shown', async () => {
+    // Simulated database: the terminal transition and its event commit together, right after the second history read.
+    let committed = false
+    let historyReads = 0
+    const calls = mockFetch(async (call) => {
+      if (call.url.endsWith('/events')) {
+        const snapshot = committed
+        if (++historyReads === 2) committed = true
+        return json(200, [
+          event(1, 'REQUESTED'),
+          event(2, 'SUBMITTED', { previousStatus: 'REQUESTED', currentStatus: 'PENDING' }),
+          ...(snapshot ? [event(3, 'CONFIRMED', { previousStatus: 'PENDING', currentStatus: 'CONFIRMED' })] : []),
+        ])
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+      return json(200, committed ? operation({ status: 'CONFIRMED', completedAt: '2026-12-20T12:01:00Z' }) : operation())
+    })
+    render(<OperationDetail operationId={ID} onClose={() => {}} onLoaded={() => {}} />)
+
+    await flush()
+    await advance(DETAIL_POLL_MS)
+    await advance(DETAIL_POLL_MS)
+    await advance(DETAIL_POLL_MS * 5)
+
+    expect(screen.getByText(/Portabilidade confirmada pela Central/)).toBeTruthy()
+    const titles = [...screen.getByRole('list', { name: /Histórico de eventos/ }).querySelectorAll('.timeline__title')]
+    expect(titles.map((title) => title.firstChild?.textContent)).toEqual([
+      'Solicitação registrada',
+      'Enviada à Central',
+      'Confirmada pela Central',
+    ])
+    const detailReads = calls.filter((call) => call.url === `/api/v1/operations/${ID}`).length
+    await advance(DETAIL_POLL_MS * 5)
+    expect(calls.filter((call) => call.url === `/api/v1/operations/${ID}`)).toHaveLength(detailReads)
   })
 })

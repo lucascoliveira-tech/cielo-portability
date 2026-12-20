@@ -28,7 +28,7 @@ import org.springframework.test.web.servlet.assertj.MvcTestResult;
 class OperationQueryApiTest extends IntegrationTest {
 
     private static final String OPERATIONS = "/operacoes-portabilidade";
-    private static final Reply ACCEPTED = Reply.json(202, "{\"protocolo\":\"proto-1\"}");
+    private static final Reply ACCEPTED = Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}");
 
     @Autowired
     OperationService service;
@@ -55,8 +55,8 @@ class OperationQueryApiTest extends IntegrationTest {
     @Test
     void returnsOperationDetailsWithSnapshotsAndTerminalRejection() {
         UUID id = submit("key-1", "BEN-001", "PAR-0011");
-        CENTRAL.reply("GET", OPERATIONS + "/proto-1", Reply.json(200,
-                "{\"protocolo\":\"proto-1\",\"status\":\"REJEITADA\",\"motivoRejeicao\":\"Margem insuficiente\"}"));
+        CENTRAL.reply("GET", OPERATIONS + "/11111111-1111-4111-8111-111111111111", Reply.json(200,
+                "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"REJEITADA\",\"motivoRejeicao\":\"Margem insuficiente\"}"));
         makeDue(id);
         processor.processDueOperations();
 
@@ -64,7 +64,7 @@ class OperationQueryApiTest extends IntegrationTest {
 
         assertThat(result).hasStatusOk().bodyJson().extractingPath("$.status").isEqualTo("REJECTED");
         assertThat(result).bodyJson().extractingPath("$.rejectionReason").isEqualTo("Margem insuficiente");
-        assertThat(result).bodyJson().extractingPath("$.protocol").isEqualTo("proto-1");
+        assertThat(result).bodyJson().extractingPath("$.protocol").isEqualTo("11111111-1111-4111-8111-111111111111");
         assertThat(result).bodyJson().extractingPath("$.completedAt").isNotNull();
         assertThat(result).bodyJson().extractingPath("$.nextAttemptAt").isNull();
         assertThat(result).bodyJson().extractingPath("$.lastIntegrationFailure").isNull();
@@ -92,7 +92,7 @@ class OperationQueryApiTest extends IntegrationTest {
     @Test
     void listsRecentOperationsNewestFirstWithoutAccountsAndFiltersByBeneficiary() throws Exception {
         UUID first = submit("key-1", "BEN-001", "PAR-0011");
-        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"proto-2\"}"));
+        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"22222222-2222-4222-8222-222222222222\"}"));
         UUID second = submit("key-2", "BEN-002", "PAR-0021", "PAR-0022");
 
         MvcTestResult all = mockMvc.get().uri("/api/v1/operations").exchange();
@@ -115,8 +115,8 @@ class OperationQueryApiTest extends IntegrationTest {
         CENTRAL.reply("POST", OPERATIONS, ACCEPTED);
         makeDue(id);
         processor.processDueOperations();
-        CENTRAL.reply("GET", OPERATIONS + "/proto-1",
-                Reply.json(200, "{\"protocolo\":\"proto-1\",\"status\":\"CONFIRMADA\",\"motivoRejeicao\":null}"));
+        CENTRAL.reply("GET", OPERATIONS + "/11111111-1111-4111-8111-111111111111",
+                Reply.json(200, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"CONFIRMADA\",\"motivoRejeicao\":null}"));
         makeDue(id);
         processor.processDueOperations();
 
@@ -176,7 +176,7 @@ class OperationQueryApiTest extends IntegrationTest {
         assertThat(processor.processDueOperations()).isEqualTo(1);
         assertThat(jdbc.queryForObject("select status from portability_operations where id = ?", String.class,
                 secondId)).isEqualTo("REQUESTED");
-        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"proto-2\"}"));
+        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"22222222-2222-4222-8222-222222222222\"}"));
         makeDue(secondId);
         processor.processDueOperations();
         assertThat(jdbc.queryForObject("select status from portability_operations where id = ?", String.class,

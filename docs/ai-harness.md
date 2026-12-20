@@ -12,8 +12,8 @@ Primary implementation: Claude Code. Fallback: Codex when Claude usage limit is 
 - At planning time, no source code had been generated or executed and no build or test results existed (see the session log below for later work).
 
 ## Handoff
-Current task: F08 — final validation and delivery preparation. Status: done locally, awaiting final human review (not committed). F07 was committed by the owner as `bc396e0`.
-Next action: owner's final review, then the owner commits and decides on publishing the repository (public GitHub link for delivery). No further backlog item is planned.
+Current task: F09 follow-up — re-review findings R1–R2 (frontend). Status: fixed and verified locally, awaiting targeted independent verification (not committed). Baseline: `f065786`; the F09 working-tree changes (H1–L2) are preserved and still uncommitted.
+Next action: targeted independent verification of R1–R2; then the owner commits F09.
 
 For each implementation session append a short entry:
 - Date, tool and actual prompt (or link to a committed prompt).
@@ -226,3 +226,87 @@ Commands executed and results (JAVA_HOME = Temurin 25.0.4):
 
 Limitations and gaps: see README "Known limitations" (simulation without authentication; HMAC without replay protection or rotation; indefinite retries without alerting; trigger-based append-only; no pagination; no committed browser E2E suite; per-tab key persistence). Nothing was committed, pushed or published.
 Human review: pending (final).
+
+### 2026-12-20 — F09 Corrective maintenance after the independent Codex review (Claude Code, Opus 5.5)
+Prompt (user): "F09 — Corrective Maintenance. Baseline commit: f065786. Read AGENTS.md, the approved specifications, architecture and AI harness. The following findings were identified during an independent Codex code review. Delivery verdict: NOT READY." It was followed by the ten findings (summarized below) and the execution rules: "First verify each finding against the actual source code. Record the independent review findings in the AI harness. Resolve all 10 findings. Add targeted regression tests. Preserve the approved architecture. Avoid unrelated refactoring and new dependencies. Run all Java and frontend test suites. Run frontend build, lint and Docker smoke tests. Document actual results and remaining limitations. Report each finding with its resolution, changed files and test evidence. Do not commit or push. Stop for independent re-review."
+
+An earlier message in the same session asked for this cycle without including the review. Claude Code reported that the findings were missing and asked for them instead of guessing.
+
+Independent review (Codex, static analysis; it reported frontend 28/28 and did not rerun Java or Docker):
+- **H1:** concurrent identical submissions could return a reservation or eligibility conflict instead of the original operation.
+- **H2:** the backend accepted any alphanumeric Central protocol, while the Central's status endpoint only accepts UUIDs. The operation was then stranded in PENDING.
+- **H3:** a late submission response for beneficiary A, arriving after switching to B, showed A's schedule under B's heading.
+- **M1:** the submission banner stayed "aguarda a decisão" after confirmation or rejection.
+- **M2:** detail and history were read in parallel, so a terminal detail could show without its final event, and polling then stopped.
+- **M3:** many invalid installments produced a Central rejection reason longer than varchar(1000), and no consistent installment limit existed.
+- **M4:** the Central's idempotency canonical form joined fields with "," and "\n", which is ambiguous.
+- **M5:** the Central's free-text rejection reason was copied into append-only audit events; the sanitizer does not mask account numbers.
+- **L1:** the frontend in-memory key fallback was ignored when sessionStorage writes failed but reads worked.
+- **L2:** the Central used the JVM default time zone for eligibility, while the backend uses UTC.
+
+Each finding was checked against the code first; all 10 were confirmed. For L2, the backend was already correct (UTC `Clock`); the defect was in the Central only. Then a regression test was written for each finding and run before any fix. Every one failed for the reported reason, except the backend L2 guard, which passed as expected. After the fixes, all passed.
+
+| Finding | Resolution | Files | Regression tests; result before the fix → after |
+|---|---|---|---|
+| H1 | After the first key lookup misses, a reservation or eligibility refusal (pre-check, in-transaction check, or the partial unique index) now re-reads the key. If an operation with that key exists, the same request gets it and a different request gets `IDEMPOTENCY_KEY_CONFLICT`; otherwise the refusal stands. | `backend/.../application/OperationService.java` | New `ConcurrentIdempotencyTest` (3). The second request is held inside its Central schedule lookup (stub hook) until the first one has committed and submitted; read timeout raised to 10 s in this class only. Before: `InstallmentNotEligibleException` (realistic Central showing `EM_PORTABILIDADE`), `InstallmentInActiveOperationException` (reservation check), and the wrong exception for a different payload. After: same operation ×2 and `IdempotencyConflictException`; 1 operation and 1 Central POST each time; 5/5 repeated runs passed. |
+| H2 | The gateway accepts only canonical lowercase UUID protocols, the form the Central issues and its status endpoint accepts. Anything else is `UNEXPECTED_RESPONSE` before the transition, so the operation stays `REQUESTED` and is resubmitted with the same key. Test fixtures `proto-N` were replaced by UUIDs. | `HttpCentralGateway.java`; fixtures in 4 backend test classes | `HttpCentralGatewayTest.submissionWithAProtocolThatIsNotACanonicalUuidIsUnexpected` (`proto-1`, no hyphens, `1-1-1-1-1`, uppercase, too long): no exception → `UNEXPECTED_RESPONSE`. `OperationProcessingTest.protocolThatIsNotAUuid...`: status was `PENDING` → `REQUESTED` with no protocol, then `PENDING` with a UUID after resubmission with the same key. Live: real Central protocols pass (smoke test). |
+| H3 | `App` keeps the displayed beneficiary in a ref. Schedule responses and errors, submission responses, and detail callbacks for another beneficiary are ignored. | `frontend/src/App.tsx` | `App.test` H3 (delayed POST, switch to BEN-002, then the response arrives): PAR-0102 shown under "Agenda de descontos de BEN-002" → BEN-002's schedule only, no banner, no new BEN-001 schedule request. |
+| M1 | `OperationDetail` reports every load (`onLoaded(operation, statusChanged)`). The banner follows its operation and is cleared at `CONFIRMED`/`REJECTED`, or when the detail is closed or another operation is selected. | `App.tsx`, `OperationDetail.tsx` | `App.test` M1 (detail already confirmed on first load): banner still "aguarda a decisão" → no banner. |
+| M2 | History is read after the detail, sequentially. A transition and its event commit together, so a history read that starts after a terminal status was observed contains the final event. | `OperationDetail.tsx` | `OperationDetail.test` M2 (simulated commit between the two reads): timeline without "Confirmada pela Central" and polling stopped → all three events, then polling stops. Rerun against the old code with the old callback supplied: same failure, so the prop rename played no part. |
+| M3 | One limit of 50 installments everywhere: the Central now refuses more than 50 with `400` (backend already did); the UI disables submission above 50 with a message. The Central reason is cut to 1000 characters with `...` (the backend already bounds its copy). | Central `PortabilityRequest.java`, `PortabilityOperation.java`; `PortabilityForm.tsx`; `docs/central-mock.md`, README | Central `OperationApiTest.rejectsMoreThanFiftyInstallments`: 500 → 400. `rejectionReasonForManyInvalidInstallmentsFitsItsColumn` (50 IDs of 20 characters): 500 "value too long for type character varying(1000)" → 202, `REJEITADA`, reason ≤ 1000 ending in "...". `PortabilityForm.test` M3: no limit → message and disabled button. |
+| M4 | The canonical form is length-prefixed (`length:value`) with an explicit installment count, and installments are sorted, so order still does not matter. | Central `PortabilityRequest.java` | New `PortabilityRequestTest` (3): `["A,B"]` vs `["A","B"]` and a line-break field shift were equal → different; order independence kept. API test `sameKeyWithInstallmentsThatOnlyLookAlikeWhenJoinedIsAConflict`: 202 (silent replay of another request) → 409. |
+| M5 | The REJECTED event uses a fixed description ("Rejected by the Central. The reason is kept on the operation."). The reason stays on the operation, bounded, for display. Other event texts were already built from internal values; the only Central-supplied value, the protocol, is now a validated UUID. | `OperationProcessor.java` | `OperationProcessingTest.rejectionAuditEventUsesAControlledDescription...` (reason with account 12345-6, branch 0001, CPF): copied verbatim → controlled text, no part of the reason in any event. Live: REJECTED events in the smoke database show the controlled text. |
+| L1 | After a failed storage write, the in-memory entry is authoritative until a write succeeds again. | `frontend/src/submissionKey.ts` | `submissionKey.test` L1 (2: `setItem` throws while `getItem` works, with and without an older stored entry): a new key on each retry → the same key; a changed payload still gets a new one. |
+| L2 | The Central has a UTC `Clock` bean (`TimeConfig`) and computes "today" with `LocalDate.now(clock)`, like the backend. | Central `TimeConfig.java`, `OperationService.java` | Central `EligibilityDateTest` (2, clock fixed at 2027-06-05T01:30Z, still 4 June in São Paulo): PAR-0102 (deducted 2027-06-05) was `PENDENTE` → `REJEITADA` "nao esta aberta com desconto futuro"; PAR-0103 stays eligible. Backend `TimeConfigTest` (2, guard): the application clock is UTC and the boundary follows the UTC date; it passed before and after, as the backend was already correct. |
+
+Commands executed and results (JAVA_HOME = Temurin 25.0.4):
+- Before the fixes:
+  - frontend `npx vitest run`: 7 failed / 27 passed. That was the 7 new regressions plus one existing polling test that already used the renamed `onLoaded` callback.
+  - backend `./mvnw -B -q test -Dtest=ConcurrentIdempotencyTest,HttpCentralGatewayTest,OperationProcessingTest,TimeConfigTest`: 6 failures (H1 ×3, H2 ×2, M5).
+  - central `./mvnw -B -q test -Dtest=OperationApiTest,PortabilityRequestTest,EligibilityDateTest`: 6 failures (M3 ×2, M4 ×3, L2 ×1). The 500s were confirmed as `value too long for type character varying(1000)`.
+- After the fixes:
+  - `central-mock ./mvnw -B -q verify`: exit 0, 36 tests (28 + 8), 0 failures or errors.
+  - `backend ./mvnw -B -q verify`: exit 0, 74 tests (66 + 8), 0 failures or errors. `ConcurrentIdempotencyTest` + `OperationApiTest` were repeated 5 times: exit 0 each time.
+  - frontend: `vitest run` 34/34 three times (28 + 6), `npm run build` succeeded, `npm run lint` exit 0 with no warnings.
+- Docker, from a fresh copy of the working tree with a random `.env` (removed afterwards):
+  - `config --quiet` was valid, `build --no-cache --pull` exit 0 (67 s), `up -d --wait` exit 0 (18 s) with all services healthy.
+  - `scripts/smoke-test.sh` passed twice (51 s and 46 s): confirmation with identical retry, rejection, timeout recovery, and Central unavailability with recovery.
+  - REJECTED audit rows contain only the controlled text.
+  - The logs (392 lines) contained 0 occurrences of the secret, passwords or account, and 0 ERROR lines; the only warnings were 2 expected `UNAVAILABLE`.
+  - The stack was removed with `down -v --rmi local`.
+
+Remaining limitations:
+- The Central's rejection reason is still free text stored on the operation and shown in its detail; it is bounded but not redacted.
+- The Central's hash format changed, so a Central database with operations from an older version should be recreated, or a replay of those operations would be a conflict.
+- H3/M1/M2 are covered by component tests, with no new browser run in F09.
+- The 50-installment limit is hard-coded in the backend, the Central and the UI, and the three values must be kept in sync.
+- The other limitations are as listed in the README.
+
+Nothing was committed or pushed.
+Human review: pending (independent re-review).
+
+### 2026-12-20 — F09 follow-up: re-review findings R1–R2 (Claude Code, Opus 5.5)
+Prompt (user): "Read AGENTS.md and the existing AI harness. The independent Codex re-review confirmed that all 10 original findings were resolved and independently validated 144 passing tests. Two remaining frontend defects prevent delivery." It was followed by R1 (HIGH: a late submission response can delete another submission's idempotency key; PortabilityForm.tsx, submissionKey.ts, App.tsx, App.test.tsx) and R2 (MEDIUM: incorrect banner after a status-check integration failure; App.tsx). The execution rules were: "Fix R1 and R2 only. Reproduce both defects with regression tests. Run all frontend tests, lint and build. Update the AI harness with actual evidence. Preserve existing uncommitted changes and untracked Java files. No backend changes, new dependencies or unrelated refactoring. Do not commit or push. Stop for targeted independent verification."
+
+Verification against the code: both were confirmed.
+- **R1:** `PortabilityForm` called `clearSubmissionKey()` unconditionally after a `202` and on `IDEMPOTENCY_KEY_CONFLICT`, and it removed whichever entry was stored. A late success for beneficiary A, after the user switched to B and submitted, therefore removed B's key.
+- **R2:** the banner chose its text from `lastIntegrationFailure` alone, so a `PENDING` operation with a failed status check said it would be resubmitted.
+
+| Finding | Resolution | Files | Regression tests; result before the fix → after |
+|---|---|---|---|
+| R1 | `clearSubmissionKey(settledKey)` removes the entry only if its key is the settled submission's key. It uses the same `read()` as `keyFor`, so it also covers the in-memory fallback. The form passes the key it sent, for both `202` and `IDEMPOTENCY_KEY_CONFLICT`. | `frontend/src/submissionKey.ts`, `frontend/src/components/PortabilityForm.tsx` | `App.test` R1. A's response is held, the user switches to BEN-002 and submits B (also held), A completes with `202`, B gets `504 CENTRAL_TIMEOUT`, and the user presses "Tentar novamente". Before: B's retry sent a new key. After: the retry sends B's original key. `submissionKey.test`: clearing another key keeps the stored key, with storage working and in the memory-fallback path (before: the key was removed in both). |
+| R2 | The banner text comes from status and failure together. `REQUESTED` with a failure says the submission will be resent. `PENDING` with a failure says the Central received it and the status check will be repeated. `PENDING` without a failure says it awaits the decision. | `frontend/src/App.tsx` | `App.test` R2: a successful `202` `PENDING`, then a detail load with `PENDING` + `CENTRAL_UNAVAILABLE`. Before: "O envio à Central ainda não foi confirmado ... será reenviada automaticamente". After: "A Central recebeu a solicitação, mas a última consulta da situação falhou ... a consulta da situação será repetida automaticamente". |
+
+Existing L1 tests now clear with the key they created, since `clearSubmissionKey` takes a key. Their assertions are unchanged.
+
+Commands executed and results:
+- Before the fixes, `npx vitest run`: 4 failed / 34 passed, the 4 new R1/R2 tests:
+  - App R1: expected the retry key to equal B's key, received a new UUID.
+  - App R2: the banner contained "será reenviada automaticamente".
+  - submissionKey R1, storage: another key returned.
+  - submissionKey R1, memory fallback: another key returned.
+- After the fixes, `npx vitest run`: 38/38, three consecutive runs. `npm run build` succeeded. `npm run lint` exit 0 with no warnings. `git diff --check` clean.
+- No backend, Central or Docker files changed in this follow-up. The F09 Java changes and untracked files are preserved. Java suites and Docker were not rerun for it, because no files they use changed; the earlier F09 results (backend 74, Central 36, smoke test passed twice) remain the latest.
+
+Remaining limitations: unchanged from F09 (see README "Known limitations"). Nothing was committed or pushed.
+Human review: pending (targeted independent verification).

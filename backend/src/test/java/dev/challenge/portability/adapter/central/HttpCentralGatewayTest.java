@@ -162,9 +162,9 @@ class HttpCentralGatewayTest {
 
     @Test
     void submitsOperationWithSignedIdempotencyKeyAndReadsTheProtocol() {
-        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(202, "{\"protocolo\":\"proto-1\"}"));
+        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}"));
 
-        assertThat(gateway.submitOperation("op-key-1", SUBMISSION)).isEqualTo("proto-1");
+        assertThat(gateway.submitOperation("op-key-1", SUBMISSION)).isEqualTo("11111111-1111-4111-8111-111111111111");
 
         CentralStub.Received request = CENTRAL.received().getFirst();
         assertThat(request.idempotencyKey()).isEqualTo("op-key-1");
@@ -185,30 +185,40 @@ class HttpCentralGatewayTest {
         CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(409, "{\"status\":409}"));
         assertFailure(() -> gateway.submitOperation("op-key-1", SUBMISSION), Failure.UNEXPECTED_RESPONSE);
 
-        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(200, "{\"protocolo\":\"proto-1\"}"));
+        CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(200, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}"));
         assertFailure(() -> gateway.submitOperation("op-key-1", SUBMISSION), Failure.UNEXPECTED_RESPONSE);
+    }
+
+    /** F09/H2: the Central's status endpoint only accepts its canonical UUID protocols. */
+    @Test
+    void submissionWithAProtocolThatIsNotACanonicalUuidIsUnexpected() {
+        for (String protocol : List.of("proto-1", "11111111111141118111111111111111", "1-1-1-1-1",
+                "AAAAAAAA-1111-4111-8111-111111111111", "11111111-1111-4111-8111-1111111111111")) {
+            CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(202, "{\"protocolo\":\"" + protocol + "\"}"));
+            assertFailure(() -> gateway.submitOperation("op-key-1", SUBMISSION), Failure.UNEXPECTED_RESPONSE);
+        }
     }
 
     @Test
     void readsOperationStatusWithRetryAfterOnlyWhilePending() {
-        String path = "/operacoes-portabilidade/proto-1";
-        CENTRAL.reply("GET", path, Reply.json(200, status("proto-1", "PENDENTE", null)).withHeader("Retry-After", "7"));
-        assertThat(gateway.operationStatus("proto-1"))
+        String path = "/operacoes-portabilidade/11111111-1111-4111-8111-111111111111";
+        CENTRAL.reply("GET", path, Reply.json(200, status("11111111-1111-4111-8111-111111111111", "PENDENTE", null)).withHeader("Retry-After", "7"));
+        assertThat(gateway.operationStatus("11111111-1111-4111-8111-111111111111"))
                 .isEqualTo(new CentralOperationStatus(State.PENDING, null, Duration.ofSeconds(7)));
 
-        CENTRAL.reply("GET", path, Reply.json(200, status("proto-1", "PENDENTE", null)).withHeader("Retry-After",
+        CENTRAL.reply("GET", path, Reply.json(200, status("11111111-1111-4111-8111-111111111111", "PENDENTE", null)).withHeader("Retry-After",
                 "Wed, 21 Oct 2026 07:28:00 GMT"));
-        assertThat(gateway.operationStatus("proto-1").retryAfter()).isNull();
+        assertThat(gateway.operationStatus("11111111-1111-4111-8111-111111111111").retryAfter()).isNull();
 
         CENTRAL.reply("GET", path, Reply.json(204, "").withHeader("Retry-After", "3"));
-        assertThat(gateway.operationStatus("proto-1"))
+        assertThat(gateway.operationStatus("11111111-1111-4111-8111-111111111111"))
                 .isEqualTo(new CentralOperationStatus(State.PENDING, null, Duration.ofSeconds(3)));
 
-        CENTRAL.reply("GET", path, Reply.json(200, status("proto-1", "CONFIRMADA", null)));
-        assertThat(gateway.operationStatus("proto-1")).isEqualTo(new CentralOperationStatus(State.CONFIRMED, null, null));
+        CENTRAL.reply("GET", path, Reply.json(200, status("11111111-1111-4111-8111-111111111111", "CONFIRMADA", null)));
+        assertThat(gateway.operationStatus("11111111-1111-4111-8111-111111111111")).isEqualTo(new CentralOperationStatus(State.CONFIRMED, null, null));
 
-        CENTRAL.reply("GET", path, Reply.json(200, status("proto-1", "REJEITADA", "Sem margem")));
-        assertThat(gateway.operationStatus("proto-1"))
+        CENTRAL.reply("GET", path, Reply.json(200, status("11111111-1111-4111-8111-111111111111", "REJEITADA", "Sem margem")));
+        assertThat(gateway.operationStatus("11111111-1111-4111-8111-111111111111"))
                 .isEqualTo(new CentralOperationStatus(State.REJECTED, "Sem margem", null));
         assertThat(signer.verify(HmacSigner.requestMessage("GET", path, null, new byte[0]),
                 CENTRAL.received().getLast().signature())).isTrue();
@@ -216,18 +226,18 @@ class HttpCentralGatewayTest {
 
     @Test
     void statusResponsesThatCannotBeTrustedAreTechnicalFailures() {
-        String path = "/operacoes-portabilidade/proto-1";
-        CENTRAL.reply("GET", path, Reply.json(200, status("proto-1", "REJEITADA", "x")).signedAs("00".repeat(32)));
-        assertFailure(() -> gateway.operationStatus("proto-1"), Failure.INVALID_SIGNATURE);
+        String path = "/operacoes-portabilidade/11111111-1111-4111-8111-111111111111";
+        CENTRAL.reply("GET", path, Reply.json(200, status("11111111-1111-4111-8111-111111111111", "REJEITADA", "x")).signedAs("00".repeat(32)));
+        assertFailure(() -> gateway.operationStatus("11111111-1111-4111-8111-111111111111"), Failure.INVALID_SIGNATURE);
 
-        CENTRAL.reply("GET", path, Reply.json(200, status("proto-2", "CONFIRMADA", null)));
-        assertFailure(() -> gateway.operationStatus("proto-1"), Failure.UNEXPECTED_RESPONSE);
+        CENTRAL.reply("GET", path, Reply.json(200, status("22222222-2222-4222-8222-222222222222", "CONFIRMADA", null)));
+        assertFailure(() -> gateway.operationStatus("11111111-1111-4111-8111-111111111111"), Failure.UNEXPECTED_RESPONSE);
 
-        CENTRAL.reply("GET", path, Reply.json(200, status("proto-1", "CANCELADA", null)));
-        assertFailure(() -> gateway.operationStatus("proto-1"), Failure.UNEXPECTED_RESPONSE);
+        CENTRAL.reply("GET", path, Reply.json(200, status("11111111-1111-4111-8111-111111111111", "CANCELADA", null)));
+        assertFailure(() -> gateway.operationStatus("11111111-1111-4111-8111-111111111111"), Failure.UNEXPECTED_RESPONSE);
 
         CENTRAL.reply("GET", path, Reply.json(404, "{\"status\":404}"));
-        assertFailure(() -> gateway.operationStatus("proto-1"), Failure.UNEXPECTED_RESPONSE);
+        assertFailure(() -> gateway.operationStatus("11111111-1111-4111-8111-111111111111"), Failure.UNEXPECTED_RESPONSE);
 
         CENTRAL.reply("POST", "/operacoes-portabilidade", Reply.json(202, "{\"protocolo\":\"../x\"}"));
         assertFailure(() -> gateway.submitOperation("op-key-1", SUBMISSION), Failure.UNEXPECTED_RESPONSE);

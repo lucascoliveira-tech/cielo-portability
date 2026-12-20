@@ -7,6 +7,7 @@ import dev.challenge.central.beneficiary.BeneficiaryRepository;
 import dev.challenge.central.beneficiary.Installment;
 import dev.challenge.central.beneficiary.InstallmentRepository;
 import dev.challenge.central.beneficiary.SimulationScenario;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -34,16 +35,18 @@ public class OperationService {
     private final InstallmentRepository installments;
     private final TransactionTemplate transaction;
     private final CentralProperties.Simulation simulation;
+    private final Clock clock;
 
     OperationService(OperationRepository operations, BeneficiaryRepository beneficiaries,
             AuthorizationRepository authorizations, InstallmentRepository installments,
-            TransactionTemplate transaction, CentralProperties properties) {
+            TransactionTemplate transaction, CentralProperties properties, Clock clock) {
         this.operations = operations;
         this.beneficiaries = beneficiaries;
         this.authorizations = authorizations;
         this.installments = installments;
         this.transaction = transaction;
         this.simulation = properties.simulation();
+        this.clock = clock;
     }
 
     /**
@@ -79,7 +82,7 @@ public class OperationService {
         List<Installment> selected = installments.lockAllById(request.parcelas());
         String reason = beneficiary.isEmpty()
                 ? "Beneficiario nao encontrado."
-                : ineligibilityReason(request, selected, LocalDate.now());
+                : ineligibilityReason(request, selected, LocalDate.now(clock));
 
         PortabilityOperation operation = reason == null
                 ? PortabilityOperation.pending(idempotencyKey, requestHash, request, now,

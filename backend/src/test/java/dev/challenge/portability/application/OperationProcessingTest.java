@@ -29,8 +29,8 @@ class OperationProcessingTest extends IntegrationTest {
 
     private static final String AGENDA = "/beneficiarios/BEN-001/agenda";
     private static final String OPERATIONS = "/operacoes-portabilidade";
-    private static final String STATUS = "/operacoes-portabilidade/proto-1";
-    private static final Reply ACCEPTED = Reply.json(202, "{\"protocolo\":\"proto-1\"}");
+    private static final String STATUS = "/operacoes-portabilidade/11111111-1111-4111-8111-111111111111";
+    private static final Reply ACCEPTED = Reply.json(202, "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\"}");
 
     @Autowired
     OperationService service;
@@ -59,7 +59,7 @@ class OperationProcessingTest extends IntegrationTest {
         assertThat(processor.processDueOperations()).isEqualTo(1);
 
         assertThat(column(id, "status")).isEqualTo("PENDING");
-        assertThat(column(id, "protocol")).isEqualTo("proto-1");
+        assertThat(column(id, "protocol")).isEqualTo("11111111-1111-4111-8111-111111111111");
         List<CentralStub.Received> submissions = CENTRAL.received("POST", OPERATIONS);
         assertThat(submissions).hasSize(2);
         assertThat(submissions).extracting(CentralStub.Received::idempotencyKey).containsOnly(id.toString());
@@ -77,7 +77,7 @@ class OperationProcessingTest extends IntegrationTest {
                 "INTEGRATION_FAILURE:REQUESTED->REQUESTED", "SUBMITTED:REQUESTED->PENDING",
                 "CONFIRMED:PENDING->CONFIRMED");
         // The installment is free again for a new operation (the Central issues a new protocol for it).
-        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"proto-2\"}"));
+        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"22222222-2222-4222-8222-222222222222\"}"));
         UUID next = submit("key-2", "PAR-1");
         assertThat(column(next, "status")).isEqualTo("PENDING");
     }
@@ -143,7 +143,7 @@ class OperationProcessingTest extends IntegrationTest {
                 Reply.json(200, status("REJEITADA", "x")).delayedBy(Duration.ofSeconds(2)),
                 Reply.json(200, status("REJEITADA", "x")).signedAs("00".repeat(32)),
                 Reply.json(404, "{}"),
-                Reply.json(200, status("REJEITADA", "x").replace("proto-1", "proto-9")),
+                Reply.json(200, status("REJEITADA", "x").replace("11111111-1111-4111-8111-111111111111", "99999999-9999-4999-8999-999999999999")),
                 Reply.json(200, status("DESCONHECIDO", null)));
         for (Reply failure : failures) {
             CENTRAL.reply("GET", STATUS, failure);
@@ -260,6 +260,45 @@ class OperationProcessingTest extends IntegrationTest {
         assertThat(secondsUntilNextAttempt(id)).isEqualTo(expectedSeconds);
     }
 
+    /** F09/H2: an accepted submission with an unusable protocol stays REQUESTED and is resubmitted. */
+    @Test
+    void protocolThatIsNotAUuidKeepsTheOperationRequestedAndItIsResubmitted() {
+        CENTRAL.reply("POST", OPERATIONS, Reply.json(202, "{\"protocolo\":\"proto-1\"}"));
+        UUID id = submit("key-1", "PAR-1");
+
+        assertThat(column(id, "status")).isEqualTo("REQUESTED");
+        assertThat(column(id, "protocol")).isNull();
+        assertThat(column(id, "last_failure")).isEqualTo("UNEXPECTED_RESPONSE");
+
+        CENTRAL.reply("POST", OPERATIONS, ACCEPTED);
+        makeDue(id);
+        processor.processDueOperations();
+
+        assertThat(column(id, "status")).isEqualTo("PENDING");
+        assertThat(column(id, "protocol")).isEqualTo("11111111-1111-4111-8111-111111111111");
+        assertThat(CENTRAL.received("POST", OPERATIONS)).hasSize(2)
+                .extracting(CentralStub.Received::idempotencyKey).containsOnly(id.toString());
+    }
+
+    /** F09/M5: the Central's free-text reason stays on the operation but never enters the append-only audit. */
+    @Test
+    void rejectionAuditEventUsesAControlledDescriptionInsteadOfTheCentralsReason() {
+        UUID id = submit("key-1", "PAR-1");
+        String reason = "Sem margem na conta 12345-6 agencia 0001, CPF 123.456.789-09";
+        CENTRAL.reply("GET", STATUS, Reply.json(200, status("REJEITADA", reason)));
+        makeDue(id);
+        processor.processDueOperations();
+
+        assertThat(column(id, "status")).isEqualTo("REJECTED");
+        assertThat(column(id, "rejection_reason")).isEqualTo(reason);
+        List<String> details = jdbc.queryForList(
+                "select details from operation_events where operation_id = ?::uuid order by sequence_number",
+                String.class, id.toString());
+        assertThat(details.getLast()).isEqualTo("Rejected by the Central. The reason is kept on the operation.");
+        assertThat(details).allSatisfy(detail -> assertThat(detail)
+                .doesNotContain("12345").doesNotContain("0001").doesNotContain("123.456").doesNotContain("margem"));
+    }
+
     private UUID submit(String key, String installmentId) {
         return service.submit(key, new OperationCommand("BEN-001", List.of(installmentId), "Banco Gama (ficticio)",
                 new ReceivingAccount("903", "0003", "30003-9"))).operation().getId();
@@ -311,7 +350,7 @@ class OperationProcessingTest extends IntegrationTest {
     }
 
     private static String status(String status, String reason) {
-        return "{\"protocolo\":\"proto-1\",\"status\":\"" + status + "\",\"motivoRejeicao\":"
+        return "{\"protocolo\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"" + status + "\",\"motivoRejeicao\":"
                 + (reason == null ? "null" : "\"" + reason + "\"") + "}";
     }
 

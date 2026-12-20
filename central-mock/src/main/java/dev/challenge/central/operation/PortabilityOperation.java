@@ -14,6 +14,8 @@ import java.util.UUID;
 @Table(name = "portability_operations")
 public class PortabilityOperation {
 
+    static final int MAX_REJECTION_REASON = 1000;
+
     @Id
     private UUID protocol;
 
@@ -64,7 +66,7 @@ public class PortabilityOperation {
             Instant now, String reason) {
         PortabilityOperation operation = new PortabilityOperation(idempotencyKey, requestHash, request, now);
         operation.status = OperationStatus.REJEITADA;
-        operation.rejectionReason = reason;
+        operation.rejectionReason = bounded(reason);
         operation.decidedAt = now;
         return operation;
     }
@@ -79,9 +81,15 @@ public class PortabilityOperation {
     void reject(String reason, Instant now) {
         requirePending();
         status = OperationStatus.REJEITADA;
-        rejectionReason = reason;
+        rejectionReason = bounded(reason);
         decideAt = null;
         decidedAt = now;
+    }
+
+    /** The reason fits its column (varchar(1000)); a longer one is cut and marked with "...". */
+    static String bounded(String reason) {
+        return reason.length() <= MAX_REJECTION_REASON ? reason
+                : reason.substring(0, MAX_REJECTION_REASON - 3) + "...";
     }
 
     private void requirePending() {
