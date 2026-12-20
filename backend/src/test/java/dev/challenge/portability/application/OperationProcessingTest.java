@@ -288,7 +288,7 @@ class OperationProcessingTest extends IntegrationTest {
     private List<String> events(UUID id) {
         return jdbc.queryForList("""
                 select type || ':' || coalesce(previous_status, 'null') || '->' || current_status
-                from operation_events where operation_id = ? order by created_at, id""", String.class, id);
+                from operation_events where operation_id = ? order by sequence_number""", String.class, id);
     }
 
     private static <T> List<T> concurrently(int attempts, Callable<T> task) throws Exception {

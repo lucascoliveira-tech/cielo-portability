@@ -20,7 +20,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
-import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -31,9 +30,6 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 @Service
 public class OperationService {
-
-    private static final String IDEMPOTENCY_KEY_CONSTRAINT = "uk_operations_idempotency_key";
-    private static final String ACTIVE_INSTALLMENT_CONSTRAINT = "uk_operation_installments_active";
 
     private final PortabilityOperationRepository operations;
     private final OperationInstallmentRepository installments;
@@ -74,12 +70,12 @@ public class OperationService {
             operation = transaction.execute(status -> register(idempotencyKey, requestHash, command, selected,
                     claimToken));
         } catch (DataIntegrityViolationException violation) {
-            if (violates(violation, IDEMPOTENCY_KEY_CONSTRAINT)) {
+            if (Constraints.violated(violation, Constraints.IDEMPOTENCY_KEY)) {
                 // A concurrent request with the same key committed first.
                 return replay(operations.findByIdempotencyKey(idempotencyKey).orElseThrow(() -> violation),
                         requestHash);
             }
-            if (violates(violation, ACTIVE_INSTALLMENT_CONSTRAINT)) {
+            if (Constraints.violated(violation, Constraints.ACTIVE_INSTALLMENT)) {
                 throw new InstallmentInActiveOperationException(
                         installments.findActiveInstallmentIds(command.installmentIds()));
             }
@@ -149,15 +145,5 @@ public class OperationService {
 
     private OperationView view(PortabilityOperation operation) {
         return new OperationView(operation, installments.findByOperationIdOrderByInstallmentId(operation.getId()));
-    }
-
-    private static boolean violates(DataIntegrityViolationException violation, String constraint) {
-        for (Throwable cause = violation; cause != null; cause = cause.getCause()) {
-            if (cause instanceof ConstraintViolationException hibernate
-                    && constraint.equalsIgnoreCase(hibernate.getConstraintName())) {
-                return true;
-            }
-        }
-        return false;
     }
 }

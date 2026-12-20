@@ -1,5 +1,6 @@
 package dev.challenge.portability.domain;
 
+import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
@@ -8,13 +9,20 @@ import jakarta.persistence.Table;
 import java.time.Instant;
 import java.util.UUID;
 
-/** Append-only audit entry. It has no setters and is only ever inserted. */
+/**
+ * Append-only audit entry. It has no setters, is only ever inserted, and the database rejects updates, deletes and
+ * truncation (V4 triggers).
+ */
 @Entity
 @Table(name = "operation_events")
 public class OperationEvent {
 
     @Id
     private UUID id;
+
+    /** Assigned by the database; defines chronological order. */
+    @Column(insertable = false, updatable = false)
+    private Long sequenceNumber;
 
     private UUID operationId;
 
@@ -42,8 +50,12 @@ public class OperationEvent {
         this.type = type;
         this.previousStatus = previousStatus;
         this.currentStatus = currentStatus;
-        this.details = details;
+        this.details = AuditDetails.sanitize(details);
         this.createdAt = createdAt;
+    }
+
+    public Long getSequenceNumber() {
+        return sequenceNumber;
     }
 
     public UUID getOperationId() {

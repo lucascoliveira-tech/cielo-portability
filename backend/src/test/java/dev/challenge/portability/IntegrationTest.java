@@ -1,6 +1,7 @@
 package dev.challenge.portability;
 
 import dev.challenge.portability.domain.AuthorizationRepository;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -38,9 +39,14 @@ public abstract class IntegrationTest {
     @Autowired
     protected JdbcTemplate jdbc;
 
+    @Autowired
+    Flyway flyway;
+
+    /** Rebuilds the schema: audit events are append-only, so they cannot be truncated or deleted. */
     @BeforeEach
     protected void resetState() {
         CENTRAL.reset();
-        jdbc.execute("truncate operation_events, operation_installments, portability_operations, authorizations");
+        flyway.clean();
+        flyway.migrate();
     }
 }

@@ -8,3 +8,8 @@ operations:
   processing:
     # Tests trigger processing explicitly through OperationProcessor.processDueOperations().
     scheduler-enabled: false
+
+spring:
+  flyway:
+    # IntegrationTest rebuilds the schema before each test.
+    clean-disabled: false

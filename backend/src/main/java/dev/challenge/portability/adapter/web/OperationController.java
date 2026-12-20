@@ -1,8 +1,10 @@
 package dev.challenge.portability.adapter.web;
 
 import dev.challenge.portability.application.OperationCommand;
+import dev.challenge.portability.application.OperationQueries;
 import dev.challenge.portability.application.OperationService;
 import dev.challenge.portability.application.OperationView;
+import dev.challenge.portability.domain.OperationEvent;
 import dev.challenge.portability.domain.OperationInstallment;
 import dev.challenge.portability.domain.PortabilityOperation;
 import dev.challenge.portability.domain.ReceivingAccount;
@@ -15,10 +17,13 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -33,9 +38,11 @@ class OperationController {
     private static final Pattern ACCOUNT = Pattern.compile("(?=.{1,20}$)\\d+(-[0-9Xx])?");
 
     private final OperationService service;
+    private final OperationQueries queries;
 
-    OperationController(OperationService service) {
+    OperationController(OperationService service, OperationQueries queries) {
         this.service = service;
+        this.queries = queries;
     }
 
     /**
@@ -50,6 +57,26 @@ class OperationController {
         }
         OperationView view = service.submit(idempotencyKey, request.toCommand());
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(OperationResponse.from(view));
+    }
+
+    /** The 100 most recent operations, newest first, optionally for one beneficiary. No account data. */
+    @GetMapping
+    List<OperationSummary> list(@RequestParam(required = false) String beneficiaryId) {
+        if (beneficiaryId != null) {
+            Identifiers.require("beneficiaryId", beneficiaryId);
+        }
+        return queries.recent(beneficiaryId).stream().map(OperationSummary::from).toList();
+    }
+
+    @GetMapping("/{id}")
+    OperationResponse get(@PathVariable UUID id) {
+        return OperationResponse.from(queries.get(id));
+    }
+
+    /** Append-only audit history in the order it was written. */
+    @GetMapping("/{id}/events")
+    List<EventResponse> events(@PathVariable UUID id) {
+        return queries.events(id).stream().map(EventResponse::from).toList();
     }
 
     private static ResponseStatusException badRequest(String detail) {
@@ -110,10 +137,15 @@ class OperationController {
         }
     }
 
-    /** {@code lastIntegrationFailure} uses the same codes as the Problem responses (e.g. CENTRAL_TIMEOUT). */
+    /**
+     * Operation details. {@code lastIntegrationFailure} uses the Problem codes (e.g. CENTRAL_TIMEOUT); with
+     * {@code consecutiveFailures} and {@code nextAttemptAt} it tells the user that a retry is scheduled. A technical
+     * failure never sets {@code rejectionReason}.
+     */
     record OperationResponse(UUID id, String beneficiaryId, String status, String protocol, String assigneeCreditor,
-            AccountDto destinationAccount, List<InstallmentDto> installments, String lastIntegrationFailure,
-            Instant createdAt, Instant updatedAt) {
+            AccountDto destinationAccount, List<InstallmentDto> installments, String rejectionReason,
+            String lastIntegrationFailure, int consecutiveFailures, int submissionAttempts, Instant nextAttemptAt,
+            Instant createdAt, Instant updatedAt, Instant completedAt) {
 
         static OperationResponse from(OperationView view) {
             PortabilityOperation operation = view.operation();
@@ -121,8 +153,40 @@ class OperationController {
                     operation.getStatus().name(), operation.getProtocol(), operation.getAssigneeCreditor(),
                     AccountDto.from(operation.getDestinationAccount()),
                     view.installments().stream().map(InstallmentDto::from).toList(),
-                    operation.getLastFailure() == null ? null : "CENTRAL_" + operation.getLastFailure(),
-                    operation.getCreatedAt(), operation.getUpdatedAt());
+                    operation.getRejectionReason(), failureCode(operation), operation.getConsecutiveFailures(),
+                    operation.getSubmissionAttempts(), operation.getNextAttemptAt(), operation.getCreatedAt(),
+                    operation.getUpdatedAt(), operation.getCompletedAt());
         }
+    }
+
+    record OperationSummary(UUID id, String beneficiaryId, String status, String protocol, String assigneeCreditor,
+            List<String> installmentIds, BigDecimal totalAmount, String rejectionReason, String lastIntegrationFailure,
+            Instant createdAt, Instant updatedAt, Instant completedAt) {
+
+        static OperationSummary from(OperationView view) {
+            PortabilityOperation operation = view.operation();
+            return new OperationSummary(operation.getId(), operation.getBeneficiaryId(), operation.getStatus().name(),
+                    operation.getProtocol(), operation.getAssigneeCreditor(),
+                    view.installments().stream().map(OperationInstallment::getInstallmentId).toList(),
+                    view.installments().stream().map(OperationInstallment::getAmount)
+                            .reduce(BigDecimal.ZERO, BigDecimal::add),
+                    operation.getRejectionReason(), failureCode(operation), operation.getCreatedAt(),
+                    operation.getUpdatedAt(), operation.getCompletedAt());
+        }
+    }
+
+    /** Audit event; details are sanitized on write and never contain accounts, secrets or signatures. */
+    record EventResponse(long sequence, String type, String previousStatus, String currentStatus, String details,
+            Instant occurredAt) {
+
+        static EventResponse from(OperationEvent event) {
+            return new EventResponse(event.getSequenceNumber(), event.getType().name(),
+                    event.getPreviousStatus() == null ? null : event.getPreviousStatus().name(),
+                    event.getCurrentStatus().name(), event.getDetails(), event.getCreatedAt());
+        }
+    }
+
+    private static String failureCode(PortabilityOperation operation) {
+        return operation.getLastFailure() == null ? null : "CENTRAL_" + operation.getLastFailure();
     }
 }

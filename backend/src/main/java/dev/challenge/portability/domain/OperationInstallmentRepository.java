@@ -12,6 +12,8 @@ public interface OperationInstallmentRepository extends JpaRepository<OperationI
 
     List<OperationInstallment> findByOperationIdOrderByInstallmentId(UUID operationId);
 
+    List<OperationInstallment> findByOperationIdInOrderByInstallmentId(Collection<UUID> operationIds);
+
     @Query("select i.installmentId from OperationInstallment i where i.active and i.installmentId in :installmentIds")
     Set<String> findActiveInstallmentIds(Collection<String> installmentIds);
 

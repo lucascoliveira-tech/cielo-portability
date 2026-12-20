@@ -6,5 +6,5 @@ import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface OperationEventRepository extends JpaRepository<OperationEvent, UUID> {
 
-    List<OperationEvent> findByOperationIdOrderByCreatedAtAscIdAsc(UUID operationId);
+    List<OperationEvent> findByOperationIdOrderBySequenceNumberAsc(UUID operationId);
 }

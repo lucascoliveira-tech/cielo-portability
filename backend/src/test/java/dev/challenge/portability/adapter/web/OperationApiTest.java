@@ -293,7 +293,7 @@ class OperationApiTest extends IntegrationTest {
     private List<String> events() {
         return jdbc.queryForList("""
                 select type || ':' || coalesce(previous_status, 'null') || '->' || current_status
-                from operation_events order by created_at, id""", String.class);
+                from operation_events order by sequence_number""", String.class);
     }
 
     private int count(String table) {

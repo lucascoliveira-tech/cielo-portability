@@ -15,6 +15,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -118,13 +119,24 @@ public class OperationProcessor {
         } catch (CentralIntegrationException failure) {
             return recordFailure(claim, "SUBMISSION", failure);
         }
-        return commit(claim, current -> {
-            Instant now = clock.instant();
-            if (current.acceptByCentral(protocol, now, now.plus(properties.polling().defaultInterval()))) {
-                events.save(new OperationEvent(current.getId(), OperationEventType.SUBMITTED,
-                        OperationStatus.REQUESTED, OperationStatus.PENDING, "Central protocol: " + protocol, now));
+        try {
+            return commit(claim, current -> {
+                Instant now = clock.instant();
+                if (current.acceptByCentral(protocol, now, now.plus(properties.polling().defaultInterval()))) {
+                    events.save(new OperationEvent(current.getId(), OperationEventType.SUBMITTED,
+                            OperationStatus.REQUESTED, OperationStatus.PENDING, "Central protocol: " + protocol, now));
+                }
+            });
+        } catch (DataIntegrityViolationException violation) {
+            if (!Constraints.violated(violation, Constraints.PROTOCOL)) {
+                throw violation;
             }
-        });
+            // The Central must issue one protocol per operation; a reused one cannot be trusted. Recoverable: the
+            // operation stays REQUESTED and is resubmitted with backoff, never rejected.
+            return recordFailure(claim, "SUBMISSION", new CentralIntegrationException(
+                    CentralIntegrationException.Failure.UNEXPECTED_RESPONSE,
+                    "Central returned protocol " + protocol + ", already assigned to another operation"));
+        }
     }
 
     private OperationView checkStatus(PortabilityOperation operation, Claim claim) {
@@ -177,6 +189,8 @@ public class OperationProcessor {
             PortabilityOperation current = operations.findById(claim.operationId()).orElseThrow();
             if (current.holdsClaim(claim.token())) {
                 outcome.accept(current);
+                // Flush here so constraint violations surface as translated exceptions inside this method.
+                operations.flush();
             } else {
                 log.info("Claim on operation {} was lost; outcome discarded", claim.operationId());
             }

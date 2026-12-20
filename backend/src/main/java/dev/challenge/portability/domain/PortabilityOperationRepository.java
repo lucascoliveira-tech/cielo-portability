@@ -11,6 +11,10 @@ public interface PortabilityOperationRepository extends JpaRepository<Portabilit
 
     Optional<PortabilityOperation> findByIdempotencyKey(String idempotencyKey);
 
+    List<PortabilityOperation> findTop100ByOrderByCreatedAtDescIdAsc();
+
+    List<PortabilityOperation> findTop100ByBeneficiaryIdOrderByCreatedAtDescIdAsc(String beneficiaryId);
+
     /**
      * Locks due active operations that nobody holds (or whose claim expired). SKIP LOCKED lets concurrent schedulers,
      * including other instances, claim disjoint sets.

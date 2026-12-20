@@ -6,12 +6,17 @@ import dev.challenge.portability.application.CentralIntegrationException;
 import dev.challenge.portability.application.IdempotencyConflictException;
 import dev.challenge.portability.application.InstallmentInActiveOperationException;
 import dev.challenge.portability.application.InstallmentNotEligibleException;
+import dev.challenge.portability.application.OperationNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 /**
@@ -31,6 +36,11 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(BeneficiaryNotAuthorizedException.class)
     ProblemDetail notAuthorized(BeneficiaryNotAuthorizedException exception) {
         return problem(HttpStatus.FORBIDDEN, "BENEFICIARY_NOT_AUTHORIZED", exception.getMessage());
+    }
+
+    @ExceptionHandler(OperationNotFoundException.class)
+    ProblemDetail operationNotFound(OperationNotFoundException exception) {
+        return problem(HttpStatus.NOT_FOUND, "OPERATION_NOT_FOUND", exception.getMessage());
     }
 
     @ExceptionHandler(IdempotencyConflictException.class)
@@ -73,6 +83,23 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ProblemDetail unexpected(Exception exception) {
         log.error("Unexpected error", exception);
         return problem(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Unexpected error.");
+    }
+
+    /**
+     * Spring MVC errors and ResponseStatusException (invalid input, unknown route, wrong method, malformed body) also
+     * get a {@code code}: INVALID_REQUEST for 400, otherwise the HTTP status name (e.g. NOT_FOUND).
+     */
+    @Override
+    protected ResponseEntity<Object> handleExceptionInternal(Exception exception, Object body, HttpHeaders headers,
+            HttpStatusCode statusCode, WebRequest request) {
+        ResponseEntity<Object> response = super.handleExceptionInternal(exception, body, headers, statusCode, request);
+        if (response != null && response.getBody() instanceof ProblemDetail problem
+                && (problem.getProperties() == null || !problem.getProperties().containsKey("code"))) {
+            HttpStatus status = HttpStatus.resolve(statusCode.value());
+            problem.setProperty("code", statusCode.value() == 400 ? "INVALID_REQUEST"
+                    : status != null ? status.name() : "HTTP_" + statusCode.value());
+        }
+        return response;
     }
 
     private static ProblemDetail problem(HttpStatus status, String code, String detail) {
